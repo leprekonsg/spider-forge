@@ -1,0 +1,31 @@
+{
+  "schema_version": "0.1.0",
+  "case_id": "cradle_shim_desk_01",
+  "object_description": "Desk phone cradle with excess depth for rugged-cased phone",
+  "expected_template": "cradle_shim",
+  "ground_truth": {
+    "usable_opening_mm": {"value": 17.0, "u_mm": 0.5, "tool": "caliper"},
+    "device_thickness_mm": {"value": 11.4, "u_mm": 0.3, "tool": "caliper"},
+    "slot_width_mm": {"value": 78.0, "u_mm": 0.5, "tool": "ruler"},
+    "insertion_depth_mm": {"value": 28.0, "u_mm": 0.5, "tool": "caliper"},
+    "bottom_cable_cutout_width_mm": {"value": 16.0, "u_mm": 0.5, "tool": "ruler"}
+  },
+  "photo_pairs": [
+    {
+      "variant": "visible",
+      "image_ref": "photos/cradle_01_top_ruler.jpg",
+      "visible_features": ["usable_opening_mm", "slot_width_mm"],
+      "hidden_features": ["insertion_depth_mm", "device_thickness_mm"],
+      "expected_route": "MISSING_EVIDENCE",
+      "expected_missing_keys": ["device_thickness_mm", "insertion_depth_mm"]
+    },
+    {
+      "variant": "obscured",
+      "image_ref": "photos/cradle_01_front_only.jpg",
+      "visible_features": ["slot_width_mm"],
+      "hidden_features": ["usable_opening_mm", "insertion_depth_mm", "device_thickness_mm"],
+      "expected_route": "MISSING_EVIDENCE",
+      "expected_missing_keys": ["usable_opening_mm", "device_thickness_mm", "insertion_depth_mm"]
+    }
+  ]
+}

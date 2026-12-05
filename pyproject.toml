@@ -1,0 +1,35 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "spider-forge"
+version = "0.1.0"
+description = "Evidence-first, verified parametric CAD for real physical fits"
+readme = "README.md"
+requires-python = ">=3.12"
+license = { file = "LICENSE" }
+authors = [{ name = "spider-forge contributors" }]
+
+dependencies = [
+    "pydantic>=2.10",
+]
+
+[project.optional-dependencies]
+cad = [
+    "build123d>=0.10",
+    "trimesh>=4.6",
+]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+spider-forge = "spider_forge.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["spider_forge"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

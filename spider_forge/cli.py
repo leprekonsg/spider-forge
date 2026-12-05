@@ -1,0 +1,223 @@
+"""Command-line interface for Spider Forge (Weekend-1 deterministic workflow)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import uuid
+from pathlib import Path
+
+from spider_forge.config import default_printer_profile, load_contract
+from spider_forge.db import (
+    connect,
+    import_compatibility_passport,
+    log_unsupported_request,
+    record_print_trial,
+    save_part_build,
+)
+from spider_forge.router import route_request
+from spider_forge.schemas import CradleShimInput, PartRequest, PrintTrialRecord
+from spider_forge.templates.cradle_shim import build_cradle_shim_bundle
+from spider_forge.tolerance import plan_cradle_shim
+
+
+def _cmd_route(args: argparse.Namespace) -> int:
+    policy = load_contract()
+    measurements: dict[str, float | None] = {}
+    if args.opening_mm is not None:
+        measurements["usable_opening_mm"] = args.opening_mm
+    if args.device_thickness_mm is not None:
+        measurements["device_thickness_mm"] = args.device_thickness_mm
+    if args.slot_width_mm is not None:
+        measurements["slot_width_mm"] = args.slot_width_mm
+    if args.insertion_depth_mm is not None:
+        measurements["insertion_depth_mm"] = args.insertion_depth_mm
+    if args.cable_cutout_width_mm is not None:
+        measurements["bottom_cable_cutout_width_mm"] = args.cable_cutout_width_mm
+
+    req = PartRequest(
+        description=args.description,
+        part_type=args.part_type,
+        measurements=measurements,
+        charging_required=args.charging_required,
+    )
+    decision = route_request(req, policy)
+    if decision.should_log_unsupported and args.db:
+        conn = connect(args.db)
+        try:
+            log_unsupported_request(
+                conn,
+                part_type=req.part_type,
+                description=req.description,
+                measurements=req.measurements,
+                reason=decision.reason,
+            )
+        finally:
+            conn.close()
+    print(decision.model_dump_json(indent=2))
+    return 0 if decision.outcome == "TEMPLATE_MATCH" else 2
+
+
+def _shim_input_from_args(args: argparse.Namespace) -> CradleShimInput:
+    return CradleShimInput(
+        usable_opening_mm=args.opening_mm,
+        opening_u_mm=args.opening_u_mm,
+        device_thickness_mm=args.device_thickness_mm,
+        device_u_mm=args.device_u_mm,
+        slot_width_mm=args.slot_width_mm,
+        slot_width_u_mm=args.slot_width_u_mm,
+        insertion_depth_mm=args.insertion_depth_mm,
+        insertion_depth_u_mm=args.insertion_depth_u_mm,
+        charging_required=args.charging_required,
+        bottom_cable_cutout_width_mm=args.cable_cutout_width_mm,
+        retainer_lip=not args.no_retainer_lip,
+        target_clearance_mm=args.target_clearance_mm,
+    )
+
+
+def _cmd_plan_shim(args: argparse.Namespace) -> int:
+    policy = load_contract()
+    profile = default_printer_profile(policy)
+    inputs = _shim_input_from_args(args)
+    plan = plan_cradle_shim(inputs, profile, policy)
+    print(plan.model_dump_json(indent=2))
+    return 0 if plan.feasible else 1
+
+
+def _cmd_build_shim(args: argparse.Namespace) -> int:
+    policy = load_contract()
+    profile = default_printer_profile(policy)
+    inputs = _shim_input_from_args(args)
+    manifest = build_cradle_shim_bundle(inputs, profile, policy, args.out_dir)
+
+    db_path = Path(args.db) if args.db else (Path(args.out_dir) / "forge.db")
+    conn = connect(db_path)
+    try:
+        save_part_build(conn, manifest)
+    finally:
+        conn.close()
+
+    print(manifest.model_dump_json(indent=2))
+    return 0 if manifest.all_gates_passed else 1
+
+
+def _cmd_record_trial(args: argparse.Namespace) -> int:
+    policy = load_contract()
+    profile = default_printer_profile(policy)
+    verdict = args.verdict
+    if verdict is None:
+        if args.seats_fully and args.play_removed and args.removable_by_hand:
+            verdict = "PASS"
+        elif args.seats_fully:
+            verdict = "NEEDS_ADJUSTMENT"
+        else:
+            verdict = "FAIL"
+
+    trial = PrintTrialRecord(
+        id=f"trl_{uuid.uuid4().hex[:12]}",
+        part_build_id=args.build_id,
+        artifact_role=args.role,
+        variant_label=args.variant,
+        printer_profile_id=args.printer_profile_id or profile.id,
+        material=args.material or profile.material,
+        print_orientation=args.orientation,
+        slicer_profile=args.slicer_profile or profile.slicer_profile,
+        slicer_estimate_seconds=args.slicer_seconds,
+        seats_fully=args.seats_fully,
+        play_removed=args.play_removed,
+        removable_by_hand=args.removable_by_hand,
+        verdict=verdict,
+        notes=args.notes,
+    )
+    conn = connect(args.db)
+    try:
+        record_print_trial(conn, trial)
+    finally:
+        conn.close()
+    print(trial.model_dump_json(indent=2))
+    return 0
+
+
+def _cmd_import_passport(args: argparse.Namespace) -> int:
+    conn = connect(args.db)
+    try:
+        counts = import_compatibility_passport(conn, args.source_db)
+    finally:
+        conn.close()
+    print(json.dumps({"imported": counts}, indent=2))
+    return 0
+
+
+def _add_shim_measurement_flags(parser: argparse.ArgumentParser, required: bool) -> None:
+    parser.add_argument("--opening-mm", type=float, required=required)
+    parser.add_argument("--opening-u-mm", type=float, default=0.5)
+    parser.add_argument("--device-thickness-mm", type=float, required=required)
+    parser.add_argument("--device-u-mm", type=float, default=0.3)
+    parser.add_argument("--slot-width-mm", type=float, required=required)
+    parser.add_argument("--slot-width-u-mm", type=float, default=0.5)
+    parser.add_argument("--insertion-depth-mm", type=float, required=required)
+    parser.add_argument("--insertion-depth-u-mm", type=float, default=0.5)
+    parser.add_argument("--charging-required", action="store_true")
+    parser.add_argument("--cable-cutout-width-mm", type=float, default=None)
+    parser.add_argument("--no-retainer-lip", action="store_true")
+    parser.add_argument("--target-clearance-mm", type=float, default=None)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="spider-forge",
+        description="Spider Forge: verified, evidence-first parametric CAD.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_route = sub.add_parser("route", help="Route a part request (4-way deterministic gate)")
+    p_route.add_argument("--part-type", default=None)
+    p_route.add_argument("--description", default="")
+    p_route.add_argument("--db", default=None, help="Optional SQLite DB to log unsupported requests")
+    _add_shim_measurement_flags(p_route, required=False)
+    p_route.set_defaults(func=_cmd_route)
+
+    p_plan = sub.add_parser("plan-shim", help="Compute signed clearance & coupon schedule for cradle_shim")
+    _add_shim_measurement_flags(p_plan, required=True)
+    p_plan.set_defaults(func=_cmd_plan_shim)
+
+    p_build = sub.add_parser("build-shim", help="Build full shim + coupons (.stl/.step/manifest.json) and gate")
+    _add_shim_measurement_flags(p_build, required=True)
+    p_build.add_argument("--out-dir", required=True)
+    p_build.add_argument("--db", default=None, help="SQLite DB path (defaults to <out-dir>/forge.db)")
+    p_build.set_defaults(func=_cmd_build_shim)
+
+    p_trial = sub.add_parser("record-trial", help="Log a coupon or full-part physical print trial")
+    p_trial.add_argument("--db", required=True)
+    p_trial.add_argument("--build-id", required=True)
+    p_trial.add_argument("--role", choices=("coupon", "full_part"), required=True)
+    p_trial.add_argument("--variant", required=True)
+    p_trial.add_argument("--orientation", default="flat_front")
+    p_trial.add_argument("--printer-profile-id", default=None)
+    p_trial.add_argument("--material", default=None)
+    p_trial.add_argument("--slicer-profile", default=None)
+    p_trial.add_argument("--slicer-seconds", type=int, default=None)
+    p_trial.add_argument("--seats-fully", action="store_true")
+    p_trial.add_argument("--play-removed", action="store_true")
+    p_trial.add_argument("--removable-by-hand", action="store_true")
+    p_trial.add_argument("--verdict", choices=("PASS", "FAIL", "NEEDS_ADJUSTMENT"), default=None)
+    p_trial.add_argument("--notes", default="")
+    p_trial.set_defaults(func=_cmd_record_trial)
+
+    p_imp = sub.add_parser("import-passport", help="Import hardware objects & evidence from Compatibility Passport SQLite")
+    p_imp.add_argument("--source-db", required=True)
+    p_imp.add_argument("--db", required=True)
+    p_imp.set_defaults(func=_cmd_import_passport)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

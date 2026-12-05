@@ -1,0 +1,418 @@
+"""Shared SQLite Passport for Spider Forge.
+
+Reuses Compatibility Passport's (`spec-pass`) exact `objects`, `listings`,
+`configurations`, `evidence`, `evaluations`, and `meta` tables so hardware
+measured once can flow straight into CAD builds without schema drift.
+
+Adds Spider Forge tables:
+  - `printer_profiles`: calibrated printer + nozzle + slicer profiles
+  - `part_builds`: template builds, manifests, clearance reports, gate verdicts
+  - `print_trials`: separate records for `coupon` vs `full_part` physical trials
+  - `unsupported_requests`: logged template misses to guide future templates
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import uuid
+from pathlib import Path
+
+from spider_forge.schemas import BuildManifest, PrinterProfile, PrintTrialRecord
+
+PASSPORT_SCHEMA = """
+CREATE TABLE IF NOT EXISTS objects (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    object_type TEXT NOT NULL,
+    variant TEXT NOT NULL,
+    revision INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS listings (
+    id TEXT NOT NULL,
+    revision INTEGER NOT NULL DEFAULT 1,
+    title TEXT NOT NULL,
+    source_kind TEXT NOT NULL,
+    raw_text TEXT,
+    raw_input_ref TEXT,
+    extracted_json TEXT NOT NULL,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (id, revision)
+);
+CREATE TABLE IF NOT EXISTS configurations (
+    id TEXT PRIMARY KEY,
+    label TEXT NOT NULL,
+    units INTEGER NOT NULL,
+    device_id TEXT NOT NULL,
+    case_boot_id TEXT,
+    cable_id TEXT,
+    cradle_id TEXT,
+    orientation TEXT NOT NULL DEFAULT 'portrait',
+    charging_required INTEGER NOT NULL DEFAULT 0,
+    connector_type TEXT NOT NULL DEFAULT 'straight_bottom',
+    is_active_desk INTEGER NOT NULL DEFAULT 0,
+    revision INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS evidence (
+    id TEXT PRIMARY KEY,
+    predicate TEXT NOT NULL,
+    dependencies_json TEXT NOT NULL,
+    value_json TEXT NOT NULL,
+    unit TEXT,
+    stated_uncertainty_mm REAL,
+    applied_source_bound_mm REAL,
+    source TEXT NOT NULL,
+    source_phrase TEXT,
+    read_label TEXT,
+    variant_id TEXT,
+    status TEXT NOT NULL,
+    observed_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    seq INTEGER
+);
+CREATE TABLE IF NOT EXISTS evaluations (
+    id TEXT PRIMARY KEY,
+    configuration_id TEXT NOT NULL,
+    listing_id TEXT NOT NULL,
+    listing_revision INTEGER NOT NULL,
+    internal_verdict TEXT NOT NULL,
+    ui_badge TEXT NOT NULL,
+    finding_text TEXT NOT NULL,
+    lower_mm REAL,
+    upper_mm REAL,
+    inverse_spec_json TEXT,
+    evidence_ids_json TEXT NOT NULL,
+    next_action_keys_json TEXT NOT NULL,
+    evaluated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS meta (
+    k TEXT PRIMARY KEY,
+    v TEXT NOT NULL
+);
+"""
+
+FORGE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS printer_profiles (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    nozzle_diameter_mm REAL NOT NULL,
+    min_wall_perimeters INTEGER NOT NULL,
+    min_wall_mm REAL NOT NULL,
+    u_print_mm REAL NOT NULL,
+    material TEXT NOT NULL,
+    slicer_profile TEXT NOT NULL,
+    layer_height_mm REAL NOT NULL,
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS part_builds (
+    id TEXT PRIMARY KEY,
+    template_name TEXT NOT NULL,
+    template_version TEXT NOT NULL,
+    params_hash TEXT NOT NULL,
+    printer_profile_id TEXT NOT NULL,
+    all_gates_passed INTEGER NOT NULL,
+    manifest_json TEXT NOT NULL,
+    evidence_ids_json TEXT NOT NULL,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS print_trials (
+    id TEXT PRIMARY KEY,
+    part_build_id TEXT NOT NULL,
+    artifact_role TEXT NOT NULL CHECK (artifact_role IN ('coupon', 'full_part')),
+    variant_label TEXT NOT NULL,
+    printer_profile_id TEXT NOT NULL,
+    material TEXT NOT NULL,
+    print_orientation TEXT NOT NULL,
+    slicer_profile TEXT NOT NULL,
+    slicer_estimate_seconds INTEGER,
+    seats_fully INTEGER NOT NULL,
+    play_removed INTEGER NOT NULL,
+    removable_by_hand INTEGER NOT NULL,
+    verdict TEXT NOT NULL CHECK (verdict IN ('PASS', 'FAIL', 'NEEDS_ADJUSTMENT')),
+    notes TEXT NOT NULL DEFAULT '',
+    recorded_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (part_build_id) REFERENCES part_builds(id)
+);
+CREATE TABLE IF NOT EXISTS unsupported_requests (
+    id TEXT PRIMARY KEY,
+    part_type TEXT,
+    description TEXT NOT NULL,
+    measurements_json TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    logged_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+"""
+
+
+def connect(db_path: str | Path) -> sqlite3.Connection:
+    path = Path(db_path)
+    if str(path) != ":memory:":
+        path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(path, timeout=10)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.executescript(PASSPORT_SCHEMA)
+    conn.executescript(FORGE_SCHEMA)
+    return conn
+
+
+def _dumps(obj) -> str:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"))
+
+
+def _next_evidence_seq(conn: sqlite3.Connection) -> int:
+    row = conn.execute("SELECT COALESCE(MAX(seq), 0) + 1 FROM evidence").fetchone()
+    return int(row[0])
+
+
+def upsert_object(
+    conn: sqlite3.Connection,
+    *,
+    object_id: str,
+    name: str,
+    object_type: str,
+    variant: str = "std",
+) -> None:
+    with conn:
+        conn.execute(
+            "INSERT INTO objects (id, name, object_type, variant) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(id) DO UPDATE SET name=excluded.name, object_type=excluded.object_type, "
+            "variant=excluded.variant",
+            (object_id, name, object_type, variant),
+        )
+
+
+def record_measurement_evidence(
+    conn: sqlite3.Connection,
+    *,
+    predicate: str,
+    dependencies: dict,
+    value_mm: float,
+    uncertainty_mm: float | None = None,
+    source: str = "USER_MEASUREMENT",
+    read_label: str = "user_entry",
+) -> str:
+    eid = uuid.uuid4().hex
+    with conn:
+        conn.execute(
+            "INSERT INTO evidence (id, predicate, dependencies_json, value_json, unit, "
+            "stated_uncertainty_mm, source, read_label, status, seq) "
+            "VALUES (?, ?, ?, ?, 'mm', ?, ?, ?, 'VALID', ?)",
+            (
+                eid,
+                predicate,
+                _dumps(dependencies),
+                json.dumps(value_mm),
+                uncertainty_mm,
+                source,
+                read_label,
+                _next_evidence_seq(conn),
+            ),
+        )
+    return eid
+
+
+def upsert_printer_profile(conn: sqlite3.Connection, profile: PrinterProfile) -> None:
+    with conn:
+        conn.execute(
+            "INSERT INTO printer_profiles (id, name, nozzle_diameter_mm, min_wall_perimeters, "
+            "min_wall_mm, u_print_mm, material, slicer_profile, layer_height_mm) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(id) DO UPDATE SET name=excluded.name, "
+            "nozzle_diameter_mm=excluded.nozzle_diameter_mm, "
+            "min_wall_perimeters=excluded.min_wall_perimeters, "
+            "min_wall_mm=excluded.min_wall_mm, u_print_mm=excluded.u_print_mm, "
+            "material=excluded.material, slicer_profile=excluded.slicer_profile, "
+            "layer_height_mm=excluded.layer_height_mm, updated_at=CURRENT_TIMESTAMP",
+            (
+                profile.id,
+                profile.name,
+                profile.nozzle_diameter_mm,
+                profile.min_wall_perimeters,
+                profile.min_wall_mm,
+                profile.u_print_mm,
+                profile.material,
+                profile.slicer_profile,
+                profile.layer_height_mm,
+            ),
+        )
+
+
+def save_part_build(conn: sqlite3.Connection, manifest: BuildManifest) -> str:
+    upsert_printer_profile(conn, manifest.printer_profile)
+    with conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO part_builds (id, template_name, template_version, "
+            "params_hash, printer_profile_id, all_gates_passed, manifest_json, evidence_ids_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                manifest.build_id,
+                manifest.template_name,
+                manifest.template_version,
+                manifest.params_hash,
+                manifest.printer_profile.id,
+                1 if manifest.all_gates_passed else 0,
+                manifest.model_dump_json(),
+                _dumps(manifest.evidence_ids),
+            ),
+        )
+    return manifest.build_id
+
+
+def record_print_trial(conn: sqlite3.Connection, trial: PrintTrialRecord) -> str:
+    with conn:
+        conn.execute(
+            "INSERT INTO print_trials (id, part_build_id, artifact_role, variant_label, "
+            "printer_profile_id, material, print_orientation, slicer_profile, "
+            "slicer_estimate_seconds, seats_fully, play_removed, removable_by_hand, "
+            "verdict, notes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                trial.id,
+                trial.part_build_id,
+                trial.artifact_role,
+                trial.variant_label,
+                trial.printer_profile_id,
+                trial.material,
+                trial.print_orientation,
+                trial.slicer_profile,
+                trial.slicer_estimate_seconds,
+                1 if trial.seats_fully else 0,
+                1 if trial.play_removed else 0,
+                1 if trial.removable_by_hand else 0,
+                trial.verdict,
+                trial.notes,
+            ),
+        )
+    return trial.id
+
+
+def list_print_trials(
+    conn: sqlite3.Connection,
+    *,
+    part_build_id: str | None = None,
+    artifact_role: str | None = None,
+) -> list[PrintTrialRecord]:
+    clauses: list[str] = []
+    params: list = []
+    if part_build_id is not None:
+        clauses.append("part_build_id = ?")
+        params.append(part_build_id)
+    if artifact_role is not None:
+        clauses.append("artifact_role = ?")
+        params.append(artifact_role)
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    rows = conn.execute(
+        f"SELECT * FROM print_trials {where} ORDER BY recorded_at ASC, rowid ASC",
+        params,
+    ).fetchall()
+    return [
+        PrintTrialRecord(
+            id=r["id"],
+            part_build_id=r["part_build_id"],
+            artifact_role=r["artifact_role"],
+            variant_label=r["variant_label"],
+            printer_profile_id=r["printer_profile_id"],
+            material=r["material"],
+            print_orientation=r["print_orientation"],
+            slicer_profile=r["slicer_profile"],
+            slicer_estimate_seconds=r["slicer_estimate_seconds"],
+            seats_fully=bool(r["seats_fully"]),
+            play_removed=bool(r["play_removed"]),
+            removable_by_hand=bool(r["removable_by_hand"]),
+            verdict=r["verdict"],
+            notes=r["notes"],
+        )
+        for r in rows
+    ]
+
+
+def log_unsupported_request(
+    conn: sqlite3.Connection,
+    *,
+    part_type: str | None,
+    description: str,
+    measurements: dict,
+    reason: str,
+) -> str:
+    rid = uuid.uuid4().hex
+    with conn:
+        conn.execute(
+            "INSERT INTO unsupported_requests (id, part_type, description, measurements_json, reason) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (rid, part_type, description, _dumps(measurements), reason),
+        )
+    return rid
+
+
+def import_compatibility_passport(
+    target_conn: sqlite3.Connection,
+    source_db_path: str | Path,
+) -> dict[str, int]:
+    """Import objects, configurations, listings, and evidence from a Compatibility Passport DB."""
+    src = sqlite3.connect(Path(source_db_path))
+    src.row_factory = sqlite3.Row
+    counts = {"objects": 0, "configurations": 0, "listings": 0, "evidence": 0}
+    try:
+        with target_conn:
+            for row in src.execute("SELECT id, name, object_type, variant, revision FROM objects"):
+                target_conn.execute(
+                    "INSERT OR REPLACE INTO objects (id, name, object_type, variant, revision) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    tuple(row),
+                )
+                counts["objects"] += 1
+            for row in src.execute(
+                "SELECT id, label, units, device_id, case_boot_id, cable_id, cradle_id, "
+                "orientation, charging_required, connector_type, is_active_desk, revision "
+                "FROM configurations"
+            ):
+                target_conn.execute(
+                    "INSERT OR REPLACE INTO configurations (id, label, units, device_id, "
+                    "case_boot_id, cable_id, cradle_id, orientation, charging_required, "
+                    "connector_type, is_active_desk, revision) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                    tuple(row),
+                )
+                counts["configurations"] += 1
+            for row in src.execute(
+                "SELECT id, revision, title, source_kind, raw_text, raw_input_ref, extracted_json, created_at "
+                "FROM listings"
+            ):
+                target_conn.execute(
+                    "INSERT OR REPLACE INTO listings (id, revision, title, source_kind, raw_text, "
+                    "raw_input_ref, extracted_json, created_at) VALUES (?,?,?,?,?,?,?,?)",
+                    tuple(row),
+                )
+                counts["listings"] += 1
+            for row in src.execute(
+                "SELECT id, predicate, dependencies_json, value_json, unit, stated_uncertainty_mm, "
+                "applied_source_bound_mm, source, source_phrase, read_label, variant_id, status, "
+                "observed_at, seq FROM evidence"
+            ):
+                target_conn.execute(
+                    "INSERT OR REPLACE INTO evidence (id, predicate, dependencies_json, value_json, "
+                    "unit, stated_uncertainty_mm, applied_source_bound_mm, source, source_phrase, "
+                    "read_label, variant_id, status, observed_at, seq) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    tuple(row),
+                )
+                counts["evidence"] += 1
+    finally:
+        src.close()
+    return counts
+
+
+def latest_valid_evidence_mm(
+    conn: sqlite3.Connection,
+    *,
+    predicate: str,
+) -> tuple[float | None, float | None, str | None]:
+    """Return `(value_mm, stated_uncertainty_mm, evidence_id)` for the newest VALID row."""
+    row = conn.execute(
+        "SELECT id, value_json, stated_uncertainty_mm FROM evidence "
+        "WHERE predicate = ? AND status = 'VALID' "
+        "ORDER BY COALESCE(seq, 0) DESC, observed_at DESC LIMIT 1",
+        (predicate,),
+    ).fetchone()
+    if row is None:
+        return None, None, None
+    val = json.loads(row["value_json"])
+    return (float(val) if val is not None else None), row["stated_uncertainty_mm"], row["id"]

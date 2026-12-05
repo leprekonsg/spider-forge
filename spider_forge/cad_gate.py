@@ -1,0 +1,364 @@
+"""Deterministic pre-print CAD & mesh gate.
+
+Verifies three layers in order:
+  1. Template-specific functional feature checks (mating thickness, full
+     insertion length, cable cutout clearance, retainer lip geometry).
+  2. Reconciled wall-thickness check from the active PrinterProfile
+     (`effective_min_wall_mm = max(2 * nozzle, perimeters * nozzle, min_wall)`).
+  3. Exported STL mesh integrity (`trimesh` when installed, with a strict
+     half-edge manifold & signed-volume stdlib fallback).
+
+Visual render critiques may be attached as `VisualCritiqueNote`, but they are
+strictly advisory and never override deterministic feature or mesh failures.
+"""
+
+from __future__ import annotations
+
+import struct
+from collections import Counter
+from pathlib import Path
+
+from spider_forge.schemas import (
+    FeatureCheckResult,
+    GateReport,
+    MeshCheckResult,
+    PrinterProfile,
+    VisualCritiqueNote,
+)
+from spider_forge.templates.base import ShimGeometrySpec
+
+
+def _quantize(v: tuple[float, float, float]) -> tuple[int, int, int]:
+    return (round(v[0] * 10000), round(v[1] * 10000), round(v[2] * 10000))
+
+
+def _check_stl_stdlib(
+    stl_path: Path,
+    expected_bbox_mm: tuple[float, float, float],
+    bbox_tolerance_mm: float,
+) -> MeshCheckResult:
+    data = stl_path.read_bytes()
+    if len(data) < 84:
+        raise ValueError(f"STL file too small ({len(data)} bytes): {stl_path}")
+    tri_count = struct.unpack_from("<I", data, 80)[0]
+    expected_size = 84 + tri_count * 50
+    if len(data) < expected_size:
+        raise ValueError(
+            f"Truncated binary STL: header declares {tri_count} triangles, "
+            f"need {expected_size} bytes, got {len(data)}"
+        )
+
+    directed_edges: Counter[tuple[tuple[int, int, int], tuple[int, int, int]]] = Counter()
+    min_x = min_y = min_z = float("inf")
+    max_x = max_y = max_z = float("-inf")
+    signed_vol_6 = 0.0
+
+    offset = 84
+    for _ in range(tri_count):
+        vals = struct.unpack_from("<12fH", data, offset)
+        offset += 50
+        v0 = (vals[3], vals[4], vals[5])
+        v1 = (vals[6], vals[7], vals[8])
+        v2 = (vals[9], vals[10], vals[11])
+        for vx, vy, vz in (v0, v1, v2):
+            if vx < min_x:
+                min_x = vx
+            if vy < min_y:
+                min_y = vy
+            if vz < min_z:
+                min_z = vz
+            if vx > max_x:
+                max_x = vx
+            if vy > max_y:
+                max_y = vy
+            if vz > max_z:
+                max_z = vz
+
+        # Divergence theorem: 6 * signed_volume = sum v0 . (v1 x v2)
+        cx = v1[1] * v2[2] - v1[2] * v2[1]
+        cy = v1[2] * v2[0] - v1[0] * v2[2]
+        cz = v1[0] * v2[1] - v1[1] * v2[0]
+        signed_vol_6 += v0[0] * cx + v0[1] * cy + v0[2] * cz
+
+        q0, q1, q2 = _quantize(v0), _quantize(v1), _quantize(v2)
+        directed_edges[(q0, q1)] += 1
+        directed_edges[(q1, q2)] += 1
+        directed_edges[(q2, q0)] += 1
+
+    # Closed oriented 2-manifold: every directed edge appears once and its reverse appears once.
+    is_watertight = tri_count >= 4 and all(
+        count == 1 and directed_edges.get((b, a), 0) == 1
+        for (a, b), count in directed_edges.items()
+    )
+    is_winding_consistent = is_watertight
+    volume = round(signed_vol_6 / 6.0, 6)
+    is_volume = is_watertight and volume > 0.0
+
+    if tri_count == 0:
+        bbox = (0.0, 0.0, 0.0)
+    else:
+        bbox = (
+            round(max_x - min_x, 6),
+            round(max_y - min_y, 6),
+            round(max_z - min_z, 6),
+        )
+    bbox_ok = all(
+        abs(actual - exp) <= bbox_tolerance_mm
+        for actual, exp in zip(bbox, expected_bbox_mm)
+    )
+    return MeshCheckResult(
+        engine="stl_stdlib",
+        is_watertight=is_watertight,
+        is_winding_consistent=is_winding_consistent,
+        is_volume=is_volume,
+        volume_mm3=volume,
+        bbox_mm=bbox,
+        expected_bbox_mm=expected_bbox_mm,
+        bbox_within_tolerance=bbox_ok,
+        triangle_count=tri_count,
+    )
+
+
+def check_stl_mesh(
+    stl_path: str | Path,
+    expected_bbox_mm: tuple[float, float, float],
+    bbox_tolerance_mm: float = 0.15,
+    *,
+    force_stdlib: bool = False,
+) -> MeshCheckResult:
+    """Validate an exported STL mesh using `trimesh` when available."""
+    path = Path(stl_path)
+    if not force_stdlib:
+        try:
+            import trimesh
+
+            mesh = trimesh.load(str(path), force="mesh")
+            extents = tuple(round(float(x), 6) for x in mesh.extents)
+            bbox_ok = all(
+                abs(actual - exp) <= bbox_tolerance_mm
+                for actual, exp in zip(extents, expected_bbox_mm)
+            )
+            return MeshCheckResult(
+                engine="trimesh",
+                is_watertight=bool(mesh.is_watertight),
+                is_winding_consistent=bool(mesh.is_winding_consistent),
+                is_volume=bool(mesh.is_volume and mesh.volume > 0),
+                volume_mm3=round(float(mesh.volume), 6),
+                bbox_mm=(extents[0], extents[1], extents[2]),
+                expected_bbox_mm=expected_bbox_mm,
+                bbox_within_tolerance=bbox_ok,
+                triangle_count=int(len(mesh.faces)),
+            )
+        except ImportError:
+            pass
+    return _check_stl_stdlib(path, expected_bbox_mm, bbox_tolerance_mm)
+
+
+def _ray_hits_triangle_plus_z(
+    px: float,
+    py: float,
+    pz: float,
+    v0: tuple[float, float, float],
+    v1: tuple[float, float, float],
+    v2: tuple[float, float, float],
+) -> bool:
+    """2D XY barycentric test + Z intersection > pz for a +Z ray from (px, py, pz)."""
+    x0, y0, z0 = v0
+    x1, y1, z1 = v1
+    x2, y2, z2 = v2
+    denom = (y1 - y2) * (x0 - x2) + (x2 - x1) * (y0 - y2)
+    if abs(denom) < 1e-12:
+        return False
+    a = ((y1 - y2) * (px - x2) + (x2 - x1) * (py - y2)) / denom
+    b = ((y2 - y0) * (px - x2) + (x0 - x2) * (py - y2)) / denom
+    c = 1.0 - a - b
+    if a < 0.0 or b < 0.0 or c < 0.0:
+        return False
+    z_hit = a * z0 + b * z1 + c * z2
+    return z_hit > pz
+
+
+def _point_inside_stl_stdlib(
+    stl_path: Path,
+    point: tuple[float, float, float],
+) -> bool:
+    """Parity ray-cast (+Z with tiny irrational XY jitter) against a closed binary STL."""
+    px = point[0] + 1.37e-4
+    py = point[1] + 2.71e-4
+    pz = point[2]
+    data = stl_path.read_bytes()
+    tri_count = struct.unpack_from("<I", data, 80)[0]
+    offset = 84
+    hits = 0
+    for _ in range(tri_count):
+        vals = struct.unpack_from("<12fH", data, offset)
+        offset += 50
+        v0 = (vals[3], vals[4], vals[5])
+        v1 = (vals[6], vals[7], vals[8])
+        v2 = (vals[9], vals[10], vals[11])
+        if _ray_hits_triangle_plus_z(px, py, pz, v0, v1, v2):
+            hits += 1
+    return (hits % 2) == 1
+
+
+def _check_cutout_unobstructed_in_stl(
+    stl_path: Path,
+    spec: ShimGeometrySpec,
+    margin_mm: float = 0.5,
+    *,
+    force_stdlib: bool = False,
+) -> bool:
+    """Verify interior probe points of the cable cutout volume are OUTSIDE the solid."""
+    if not spec.cable_cutout_width_mm or spec.cable_cutout_height_mm <= 0:
+        return True
+    cx = spec.width_mm / 2.0
+    half_span = max(0.0, spec.cable_cutout_width_mm / 2.0 - margin_mm)
+    py = spec.cable_cutout_height_mm / 2.0
+    pz = spec.mating_thickness_mm / 2.0
+    probes = [
+        (cx, py, pz),
+        (cx - half_span * 0.5, py, pz),
+        (cx + half_span * 0.5, py, pz),
+    ]
+
+    if not force_stdlib:
+        try:
+            import trimesh
+
+            mesh = trimesh.load(str(stl_path), force="mesh")
+            contained = mesh.contains(probes)
+            return not any(bool(flag) for flag in contained)
+        except ImportError:
+            pass
+
+    return not any(_point_inside_stl_stdlib(stl_path, pt) for pt in probes)
+
+
+def evaluate_shim_artifact(
+    *,
+    spec: ShimGeometrySpec,
+    stl_path: str | Path,
+    profile: PrinterProfile,
+    policy: dict,
+    solid_metrics: dict[str, float] | None = None,
+    visual_critique: VisualCritiqueNote | None = None,
+    force_stdlib_mesh: bool = False,
+) -> GateReport:
+    """Run feature-level + wall-thickness + mesh validation on one shim/coupon artifact."""
+    cp = policy["templates"]["cradle_shim"]["clearance_policy"]
+    bbox_tol = float(cp["bbox_tolerance_mm"])
+    feat_tol = float(cp["feature_tolerance_mm"])
+    eff_min_wall = profile.effective_min_wall_mm
+    path = Path(stl_path)
+
+    mesh_check = check_stl_mesh(
+        path,
+        spec.expected_bbox_mm,
+        bbox_tolerance_mm=bbox_tol,
+        force_stdlib=force_stdlib_mesh,
+    )
+
+    feature_checks: list[FeatureCheckResult] = []
+
+    # 1. Reconciled minimum wall thickness on the actual mating shim body.
+    min_printed_s = round(spec.mating_thickness_mm - profile.u_print_mm, 6)
+    wall_ok = min_printed_s >= eff_min_wall
+    feature_checks.append(
+        FeatureCheckResult(
+            name="reconciled_min_wall_thickness",
+            passed=wall_ok,
+            expected=f">= {eff_min_wall:.2f} mm (after -u_print {profile.u_print_mm:.2f} mm)",
+            actual=f"{min_printed_s:.2f} mm (nominal {spec.mating_thickness_mm:.2f} mm)",
+            detail=f"Profile '{profile.id}': nozzle={profile.nozzle_diameter_mm} mm, perimeters={profile.min_wall_perimeters}",
+        )
+    )
+
+    # 2. Mating shim thickness matches plan (measured separately from retainer lip depth).
+    actual_z = (
+        solid_metrics["solid_bbox_z"]
+        if solid_metrics and "solid_bbox_z" in solid_metrics
+        else mesh_check.bbox_mm[2]
+    )
+    inferred_mating_z = round(actual_z - spec.retainer_lip_depth_mm, 6)
+    mating_ok = abs(inferred_mating_z - spec.mating_thickness_mm) <= max(feat_tol, bbox_tol)
+    feature_checks.append(
+        FeatureCheckResult(
+            name="mating_shim_thickness",
+            passed=mating_ok,
+            expected=f"{spec.mating_thickness_mm:.2f} mm ± {max(feat_tol, bbox_tol):.2f} mm",
+            actual=f"{inferred_mating_z:.2f} mm (total Z={actual_z:.2f} mm, lip={spec.retainer_lip_depth_mm:.2f} mm)",
+        )
+    )
+
+    # 3. Full insertion length reproduced (prevents arbitrary shallow coupons).
+    actual_y = (
+        solid_metrics["solid_bbox_y"]
+        if solid_metrics and "solid_bbox_y" in solid_metrics
+        else mesh_check.bbox_mm[1]
+    )
+    ins_ok = abs(actual_y - spec.height_mm) <= bbox_tol
+    feature_checks.append(
+        FeatureCheckResult(
+            name="insertion_length",
+            passed=ins_ok,
+            expected=f"{spec.height_mm:.2f} mm ± {bbox_tol:.2f} mm",
+            actual=f"{actual_y:.2f} mm",
+        )
+    )
+
+    # 4. Retainer lip structural wall check (when enabled).
+    if spec.retainer_lip_height_mm > 0 and spec.retainer_lip_depth_mm > 0:
+        lip_ok = (
+            spec.retainer_lip_height_mm >= eff_min_wall
+            and spec.retainer_lip_depth_mm >= eff_min_wall
+        )
+        feature_checks.append(
+            FeatureCheckResult(
+                name="retainer_lip_profile",
+                passed=lip_ok,
+                expected=f"height >= {eff_min_wall:.2f} mm and depth >= {eff_min_wall:.2f} mm",
+                actual=f"height={spec.retainer_lip_height_mm:.2f} mm, depth={spec.retainer_lip_depth_mm:.2f} mm",
+            )
+        )
+
+    # 5. Bottom cable cutout clearance + side legs (when requested on full part).
+    if spec.cable_cutout_width_mm is not None and spec.role == "full_part":
+        side_leg = round((spec.width_mm - spec.cable_cutout_width_mm) / 2.0, 6)
+        legs_ok = side_leg >= 2.0 * eff_min_wall
+        cutout_open = _check_cutout_unobstructed_in_stl(
+            path, spec, force_stdlib=force_stdlib_mesh
+        )
+        feature_checks.append(
+            FeatureCheckResult(
+                name="cable_cutout_clearance",
+                passed=legs_ok and cutout_open,
+                expected=f"open {spec.cable_cutout_width_mm:.2f} mm notch, side legs >= {2.0 * eff_min_wall:.2f} mm",
+                actual=f"open={cutout_open}, side_leg={side_leg:.2f} mm",
+            )
+        )
+
+    failure_reasons: list[str] = []
+    for fc in feature_checks:
+        if not fc.passed:
+            failure_reasons.append(f"feature:{fc.name} ({fc.actual}; expected {fc.expected})")
+    if not mesh_check.is_watertight:
+        failure_reasons.append("mesh:not_watertight")
+    if not mesh_check.is_winding_consistent:
+        failure_reasons.append("mesh:inconsistent_winding")
+    if not mesh_check.is_volume:
+        failure_reasons.append(f"mesh:non_positive_volume ({mesh_check.volume_mm3})")
+    if not mesh_check.bbox_within_tolerance:
+        failure_reasons.append(
+            f"mesh:bbox_mismatch (actual={mesh_check.bbox_mm}, expected={mesh_check.expected_bbox_mm})"
+        )
+
+    return GateReport(
+        artifact_label=spec.label,
+        artifact_role=spec.role,
+        passed=len(failure_reasons) == 0,
+        effective_min_wall_mm=eff_min_wall,
+        feature_checks=feature_checks,
+        mesh_check=mesh_check,
+        visual_critique=visual_critique,
+        failure_reasons=failure_reasons,
+    )

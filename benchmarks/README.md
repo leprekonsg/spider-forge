@@ -1,0 +1,23 @@
+# Phase 0 — Labeled Multimodal Intake Benchmark
+
+Before spending API credits on multi-model routing or CAD synthesis, build a small, permanent offline benchmark of **10–15 real household/office part photo sets** with ground-truth measurements.
+
+## Dataset Protocol
+
+For each part case:
+1. Photograph the part next to a millimeter ruler from clear angles.
+2. Include **paired photos** of the same object:
+   - `visible`: critical mating feature clearly visible against the ruler.
+   - `obscured`: critical mating feature hidden (e.g., blind bore depth, inside slot opening, hidden cable ledge, underside clip thickness).
+3. Independently record ground truth with calipers/ruler:
+   - `ground_truth_dimensions_mm` (value, unit, measurement tool, uncertainty `u_mm`)
+   - `visible_features` vs. `hidden_features`
+   - `expected_route` (`TEMPLATE_MATCH`, `MISSING_EVIDENCE`, `OUT_OF_SCOPE`, `UNSUPPORTED_GEOMETRY`)
+   - `expected_followup_questions` (for obscured cases)
+
+## Primary Metric
+
+- **Unsupported-dimension acceptance rate:** fraction of `hidden_features` for which the intake pipeline outputs a numeric value instead of abstaining (`MISSING_EVIDENCE`). Target: **0%**.
+- Secondary metrics: dimension MAE (mm) on visible features, follow-up question precision, and cost per intake call.
+
+See [`sample_intake_case.json`](sample_intake_case.json) for the JSON format.

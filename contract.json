@@ -1,0 +1,71 @@
+{
+  "schema_version": "0.1.0",
+  "default_printer_profile": {
+    "id": "fdm_04_pla_std",
+    "name": "Standard 0.4 mm FDM (PLA)",
+    "nozzle_diameter_mm": 0.4,
+    "min_wall_perimeters": 3,
+    "min_wall_mm": 1.2,
+    "u_print_mm": 0.2,
+    "material": "PLA",
+    "slicer_profile": "0.20mm_standard",
+    "layer_height_mm": 0.2
+  },
+  "templates": {
+    "cradle_shim": {
+      "version": "1.0.0",
+      "description": "Rigid spacer shim that reduces excess depth inside a phone or scanner cradle.",
+      "required_measurements": [
+        "usable_opening_mm",
+        "device_thickness_mm",
+        "slot_width_mm",
+        "insertion_depth_mm"
+      ],
+      "clearance_policy": {
+        "sign_convention": "remaining_clearance_mm = measured_gap_mm - printed_shim_thickness_mm (positive = loose/free, negative = interference/bind; thicker shim tightens fit)",
+        "basis": "total",
+        "target_clearance_mm": 0.4,
+        "min_safe_clearance_mm": 0.1,
+        "max_acceptable_play_mm": 1.5,
+        "coupon_shim_thickness_offsets_mm": [0.0, -0.2, -0.4],
+        "coupon_width_mm": 18.0,
+        "coupon_min_width_mm": 12.0,
+        "side_clearance_per_side_mm": 0.3,
+        "lead_in_chamfer_mm": 0.6,
+        "retainer_lip_height_mm": 2.0,
+        "retainer_lip_depth_mm": 2.0,
+        "bbox_tolerance_mm": 0.15,
+        "feature_tolerance_mm": 0.05
+      }
+    }
+  },
+  "out_of_scope_categories": [
+    "gear",
+    "load_bearing_hook",
+    "structural_mount",
+    "food_contact",
+    "pressure_vessel",
+    "ergonomic_curved_shell",
+    "safety_critical"
+  ],
+  "out_of_scope_keywords": {
+    "gear": ["gear", "cog", "pinion", "rack and pinion", "helical gear", "spur gear"],
+    "load_bearing_hook": ["load-bearing", "load bearing", "heavy hook", "coat hook", "pull-up", "towing", "carabiner", "ceiling hook"],
+    "structural_mount": ["structural", "suspension", "bike frame", "ladder", "drone arm", "wall anchor"],
+    "food_contact": ["food", "cup", "mug", "spoon", "fork", "straw", "cookie cutter", "coffee", "water bottle"],
+    "pressure_vessel": ["pressure", "pipe fitting", "valve", "gasket under pressure"],
+    "ergonomic_curved_shell": ["ergonomic", "mouse shell", "hand grip", "organic", "sculpted", "curved shell"],
+    "safety_critical": ["helmet", "seatbelt", "child seat", "medical", "brake"]
+  },
+  "measurement_questions": {
+    "usable_opening_mm": "Measure the inner cradle opening depth (mm) where the device sits, excluding outer lips.",
+    "device_thickness_mm": "Measure the total device-plus-case thickness (mm) at its thickest mating section.",
+    "slot_width_mm": "Measure the inner cradle slot width (mm) so the shim seats without binding on the side walls.",
+    "insertion_depth_mm": "Measure the full vertical insertion depth (mm) from the cradle rim to the seating ledge.",
+    "bottom_cable_cutout_width_mm": "Charging is required: measure the bottom cable cutout width (mm) centered on the cradle ledge."
+  },
+  "tier2_synthesis": {
+    "enabled": false,
+    "reason": "Deferred until logged unsupported_requests justify it and an OS-enforced execution sandbox exists."
+  }
+}
