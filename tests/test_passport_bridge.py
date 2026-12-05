@@ -303,12 +303,21 @@ def test_passport_opening_honors_current_revision_hull_and_disjoint_conflicts(tm
     h3 = out3["hydration"]
     assert h3["listing_revision"] == 3
     assert "usable_opening_mm" not in h3["measurements"]
+    # Rev-2 cradle dimensions must NOT leak forward into rev 3 either!
+    assert "slot_width_mm" not in h3["measurements"]
+    assert "insertion_depth_mm" not in h3["measurements"]
+    assert "bottom_cable_cutout_width_mm" not in h3["measurements"]
     assert h3["opening_conflict"] is not None
     assert h3["conflicting_evidence_ids"] == ["ev_rev3_c1", "ev_rev3_c2"]
     assert h3["route_decision"]["outcome"] == "MISSING_EVIDENCE"
-    assert h3["route_decision"]["missing_keys"] == ["usable_opening_mm"]
+    assert set(h3["route_decision"]["missing_keys"]) == {
+        "usable_opening_mm",
+        "slot_width_mm",
+        "insertion_depth_mm",
+        "bottom_cable_cutout_width_mm",
+    }
 
-    # 4. Direct bench measurement via --answer usable_opening_mm=17.3 resolves the conflict cleanly
+    # 4. Direct bench measurements for rev 3 resolve the conflict & complete rev 3 cleanly
     rc4 = cli_main(
         [
             "import-passport",
@@ -317,6 +326,9 @@ def test_passport_opening_honors_current_revision_hull_and_disjoint_conflicts(tm
             "--config-id", "cfg_rugged",
             "--listing-id", "lst_primary",
             "--answer", "usable_opening_mm=17.3",
+            "--answer", "slot_width_mm=79.0",
+            "--answer", "insertion_depth_mm=29.0",
+            "--answer", "bottom_cable_cutout_width_mm=17.0",
         ]
     )
     assert rc4 == 0
@@ -324,9 +336,137 @@ def test_passport_opening_honors_current_revision_hull_and_disjoint_conflicts(tm
     h4 = out4["hydration"]
     assert h4["route_decision"]["outcome"] == "TEMPLATE_MATCH"
     assert h4["measurements"]["usable_opening_mm"] == 17.3
+    assert h4["measurements"]["slot_width_mm"] == 79.0
     assert h4["opening_conflict"] is None
     assert "ev_rev3_c1" not in h4["evidence_ids"]
     assert "ev_rev3_c2" not in h4["evidence_ids"]
+
+
+def test_passport_case_change_listing_revision_and_bare_device_scoping(tmp_path: Path, capsys):
+    src_db = tmp_path / "spec_pass.db"
+    forge_db = tmp_path / "forge.db"
+    _create_spec_pass_db(src_db)
+
+    # 1. Record a 12.0 mm thickness follow-up + cradle dims for cfg_rugged (case_rugged) at lst_primary rev 1
+    rc1 = cli_main(
+        [
+            "import-passport",
+            "--source-db", str(src_db),
+            "--db", str(forge_db),
+            "--config-id", "cfg_rugged",
+            "--listing-id", "lst_primary",
+            "--answer", "device_thickness_mm=12.0",
+            "--answer", "slot_width_mm=78.0",
+            "--answer", "insertion_depth_mm=28.0",
+            "--answer", "bottom_cable_cutout_width_mm=16.0",
+        ]
+    )
+    assert rc1 == 0
+    out1 = json.loads(capsys.readouterr().out)
+    old_thick_eid = out1["hydration"]["evidence_by_key"]["device_thickness_mm"]
+    assert out1["hydration"]["route_decision"]["outcome"] == "TEMPLATE_MATCH"
+
+    # 2. P1: Change case_boot_id under the SAME config_id (cfg_rugged -> case_armor) and re-import:
+    #    must NOT reuse the 12.0 mm evidence from case_rugged!
+    with sqlite3.connect(src_db) as conn:
+        conn.execute(
+            "INSERT INTO objects (id, name, object_type, variant) VALUES "
+            "('case_armor', 'Armor Case', 'case_boot', 'armor')"
+        )
+        conn.execute(
+            "UPDATE configurations SET case_boot_id = 'case_armor', revision = 2 "
+            "WHERE id = 'cfg_rugged'"
+        )
+
+    rc2 = cli_main(
+        [
+            "import-passport",
+            "--source-db", str(src_db),
+            "--db", str(forge_db),
+            "--config-id", "cfg_rugged",
+            "--listing-id", "lst_primary",
+        ]
+    )
+    assert rc2 == 0
+    out2 = json.loads(capsys.readouterr().out)
+    h2 = out2["hydration"]
+    assert "device_thickness_mm" not in h2["measurements"]
+    assert old_thick_eid not in h2["evidence_ids"]
+    assert h2["route_decision"]["outcome"] == "MISSING_EVIDENCE"
+    assert h2["route_decision"]["missing_keys"] == ["device_thickness_mm"]
+
+    # 3. P1: Advance lst_primary to rev 2 for a replacement dock with ONLY a new opening claim:
+    #    must NOT inherit rev 1's slot_width_mm (78), insertion_depth_mm (28), or cable cutout (16)!
+    with sqlite3.connect(src_db) as conn:
+        conn.execute(
+            "INSERT INTO listings (id, revision, title, source_kind, extracted_json) VALUES "
+            "('lst_primary', 2, 'Replacement Dock Rev2', 'replay', '{}')"
+        )
+        conn.execute(
+            "INSERT INTO evidence (id, predicate, dependencies_json, value_json, unit, "
+            "stated_uncertainty_mm, source, read_label, status, seq) VALUES "
+            "('ev_armor_thick', 'total_thickness_mm', '{\"case_boot_id\":\"case_armor\",\"device_id\":\"dev_phone\"}', "
+            "'13.2', 'mm', 0.3, 'USER_MEASUREMENT', 'caliper', 'VALID', 30),"
+            "('ev_lst_p_rev2_open', 'usable_opening_mm', '{\"listing_id\":\"lst_primary\",\"revision\":2}', "
+            "'18.5', 'mm', 0.4, 'SELLER_CLAIM', 'listing', 'VALID', 31)"
+        )
+
+    rc3 = cli_main(
+        [
+            "import-passport",
+            "--source-db", str(src_db),
+            "--db", str(forge_db),
+            "--config-id", "cfg_rugged",
+            "--listing-id", "lst_primary",
+        ]
+    )
+    assert rc3 == 0
+    out3 = json.loads(capsys.readouterr().out)
+    h3 = out3["hydration"]
+    assert h3["listing_revision"] == 2
+    assert h3["measurements"]["device_thickness_mm"] == 13.2
+    assert h3["measurements"]["usable_opening_mm"] == 18.5
+    assert "slot_width_mm" not in h3["measurements"]
+    assert "insertion_depth_mm" not in h3["measurements"]
+    assert "bottom_cable_cutout_width_mm" not in h3["measurements"]
+    assert h3["route_decision"]["outcome"] == "MISSING_EVIDENCE"
+    assert set(h3["route_decision"]["missing_keys"]) == {
+        "slot_width_mm",
+        "insertion_depth_mm",
+        "bottom_cable_cutout_width_mm",
+    }
+
+    # 4. P2: Bare device (case_boot_id = NULL) with valid thickness scoped to (dev_phone, NULL)
+    with sqlite3.connect(src_db) as conn:
+        conn.execute(
+            "INSERT INTO configurations "
+            "(id, label, units, device_id, case_boot_id, cable_id, cradle_id, orientation, charging_required, is_active_desk, revision) "
+            "VALUES ('cfg_bare', 'Bare Phone', 1, 'dev_phone', NULL, 'c1', 'cradle_1', 'portrait', 0, 0, 1)"
+        )
+        conn.execute(
+            "INSERT INTO evidence (id, predicate, dependencies_json, value_json, unit, "
+            "stated_uncertainty_mm, source, read_label, status, seq) VALUES "
+            "('ev_bare_thick', 'total_thickness_mm', '{\"case_boot_id\":null,\"device_id\":\"dev_phone\"}', "
+            "'8.5', 'mm', 0.2, 'USER_MEASUREMENT', 'caliper', 'VALID', 40)"
+        )
+
+    rc4 = cli_main(
+        [
+            "import-passport",
+            "--source-db", str(src_db),
+            "--db", str(forge_db),
+            "--config-id", "cfg_bare",
+            "--listing-id", "lst_alt",
+            "--answer", "slot_width_mm=76.0",
+            "--answer", "insertion_depth_mm=26.0",
+        ]
+    )
+    assert rc4 == 0
+    out4 = json.loads(capsys.readouterr().out)
+    h4 = out4["hydration"]
+    assert h4["route_decision"]["outcome"] == "TEMPLATE_MATCH"
+    assert h4["measurements"]["device_thickness_mm"] == 8.5
+    assert h4["evidence_by_key"]["device_thickness_mm"] == "ev_bare_thick"
 
 
 def test_benchmark_scorer_rejects_wrong_template_on_template_match():

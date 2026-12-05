@@ -245,13 +245,16 @@ def _scoped_cradle_dimension_row(
     *,
     resolved_config_id: str | None,
     resolved_listing_id: str | None,
+    resolved_listing_revision: int | None,
 ) -> sqlite3.Row | None:
-    """Read a previously recorded cradle mating dimension scoped strictly to target hardware."""
+    """Read a previously recorded cradle mating dimension scoped strictly to target hardware & revision."""
     for row, _val, deps in _valid_numeric_rows(conn, (key,)):
         row_lid = deps.get("listing_id")
         row_cid = deps.get("config_id")
         if resolved_listing_id is not None:
             if row_lid != resolved_listing_id:
+                continue
+            if not _matches_listing_revision(deps, resolved_listing_revision):
                 continue
             if row_cid is not None and row_cid != resolved_config_id:
                 continue
@@ -286,10 +289,11 @@ def extract_cradle_request_from_passport(
     evidence_by_key: dict[str, str] = {}
     evidence_ids_by_key: dict[str, list[str]] = {}
 
-    # 1. Device + case thickness: strictly scoped to the selected configuration's hardware.
+    # 1. Device + case thickness: strictly scoped to the selected configuration's hardware
+    #    (including bare devices where case_boot_id is None). Never fall back to another case.
     thick_row = None
     if config is not None:
-        if config["device_id"] and config["case_boot_id"]:
+        if config["device_id"]:
             thick_row = _latest_valid_row(
                 conn,
                 ("total_thickness_mm", "device_thickness_mm"),
@@ -298,11 +302,15 @@ def extract_cradle_request_from_passport(
                     "case_boot_id": config["case_boot_id"],
                 },
             )
-        if thick_row is None and resolved_config_id is not None:
+        elif resolved_config_id is not None:
             thick_row = _latest_valid_row(
                 conn,
                 ("device_thickness_mm", "total_thickness_mm"),
-                dep_filter={"config_id": resolved_config_id},
+                dep_filter={
+                    "config_id": resolved_config_id,
+                    "device_id": None,
+                    "case_boot_id": config["case_boot_id"],
+                },
             )
     else:
         thick_row = _latest_valid_row(conn, ("device_thickness_mm", "total_thickness_mm"))
@@ -334,13 +342,14 @@ def extract_cradle_request_from_passport(
             evidence_by_key["usable_opening_mm"] = opening_eids[0]
             evidence_ids_by_key["usable_opening_mm"] = list(opening_eids)
 
-    # 3. Remaining cradle_shim mating dimensions, scoped strictly to target hardware.
+    # 3. Remaining cradle_shim mating dimensions, scoped strictly to target hardware & listing revision.
     for key in ("slot_width_mm", "insertion_depth_mm", "bottom_cable_cutout_width_mm"):
         row = _scoped_cradle_dimension_row(
             conn,
             key,
             resolved_config_id=resolved_config_id,
             resolved_listing_id=resolved_listing_id,
+            resolved_listing_revision=resolved_listing_revision,
         )
         if row is not None:
             measurements[key] = float(json.loads(row["value_json"]))
@@ -369,13 +378,19 @@ def extract_cradle_request_from_passport(
                 "config_id": resolved_config_id or "passport_import",
                 "listing_id": resolved_listing_id,
             }
-            if key == "usable_opening_mm" and resolved_listing_revision is not None:
+            if (
+                key in (
+                    "usable_opening_mm",
+                    "slot_width_mm",
+                    "insertion_depth_mm",
+                    "bottom_cable_cutout_width_mm",
+                )
+                and resolved_listing_revision is not None
+            ):
                 deps["revision"] = resolved_listing_revision
             if key in ("device_thickness_mm", "total_thickness_mm") and config is not None:
-                if config["device_id"]:
-                    deps["device_id"] = config["device_id"]
-                if config["case_boot_id"]:
-                    deps["case_boot_id"] = config["case_boot_id"]
+                deps["device_id"] = config["device_id"]
+                deps["case_boot_id"] = config["case_boot_id"]
             eid = record_measurement_evidence(
                 conn,
                 predicate=key,
