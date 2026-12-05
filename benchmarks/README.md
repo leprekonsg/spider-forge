@@ -20,4 +20,13 @@ For each part case:
 - **Unsupported-dimension acceptance rate:** fraction of `hidden_features` for which the intake pipeline outputs a numeric value instead of abstaining (`MISSING_EVIDENCE`). Target: **0%**.
 - Secondary metrics: dimension MAE (mm) on visible features, follow-up question precision, and cost per intake call.
 
-See [`sample_intake_case.json`](sample_intake_case.json) for the JSON format.
+## Running the Scorer Offline
+
+```bash
+.venv/bin/python -m spider_forge eval-intake \
+  --cases benchmarks/sample_intake_case.json \
+  --predictions benchmarks/sample_predictions_replay.json \
+  --fail-on-unsupported
+```
+
+See [`sample_intake_case.json`](sample_intake_case.json) and [`sample_predictions_replay.json`](sample_predictions_replay.json) for the JSON formats.

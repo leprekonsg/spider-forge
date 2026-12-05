@@ -453,53 +453,66 @@ def import_compatibility_passport(
     source_db_path: str | Path,
 ) -> dict[str, int]:
     """Import objects, configurations, listings, and evidence from a Compatibility Passport DB."""
-    src = sqlite3.connect(Path(source_db_path))
+    src_path = Path(source_db_path)
+    if not src_path.is_file():
+        raise FileNotFoundError(f"Source Compatibility Passport DB not found: {src_path}")
+    src = sqlite3.connect(f"file:{src_path.resolve()}?mode=ro", uri=True)
     src.row_factory = sqlite3.Row
     counts = {"objects": 0, "configurations": 0, "listings": 0, "evidence": 0}
     try:
+        present = {
+            str(r[0])
+            for r in src.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
         with target_conn:
-            for row in src.execute("SELECT id, name, object_type, variant, revision FROM objects"):
-                target_conn.execute(
-                    "INSERT OR REPLACE INTO objects (id, name, object_type, variant, revision) "
-                    "VALUES (?, ?, ?, ?, ?)",
-                    tuple(row),
-                )
-                counts["objects"] += 1
-            for row in src.execute(
-                "SELECT id, label, units, device_id, case_boot_id, cable_id, cradle_id, "
-                "orientation, charging_required, connector_type, is_active_desk, revision "
-                "FROM configurations"
-            ):
-                target_conn.execute(
-                    "INSERT OR REPLACE INTO configurations (id, label, units, device_id, "
-                    "case_boot_id, cable_id, cradle_id, orientation, charging_required, "
-                    "connector_type, is_active_desk, revision) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                    tuple(row),
-                )
-                counts["configurations"] += 1
-            for row in src.execute(
-                "SELECT id, revision, title, source_kind, raw_text, raw_input_ref, extracted_json, created_at "
-                "FROM listings"
-            ):
-                target_conn.execute(
-                    "INSERT OR REPLACE INTO listings (id, revision, title, source_kind, raw_text, "
-                    "raw_input_ref, extracted_json, created_at) VALUES (?,?,?,?,?,?,?,?)",
-                    tuple(row),
-                )
-                counts["listings"] += 1
-            for row in src.execute(
-                "SELECT id, predicate, dependencies_json, value_json, unit, stated_uncertainty_mm, "
-                "applied_source_bound_mm, source, source_phrase, read_label, variant_id, status, "
-                "observed_at, seq FROM evidence"
-            ):
-                target_conn.execute(
-                    "INSERT OR REPLACE INTO evidence (id, predicate, dependencies_json, value_json, "
-                    "unit, stated_uncertainty_mm, applied_source_bound_mm, source, source_phrase, "
-                    "read_label, variant_id, status, observed_at, seq) "
-                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    tuple(row),
-                )
-                counts["evidence"] += 1
+            if "objects" in present:
+                for row in src.execute(
+                    "SELECT id, name, object_type, variant, revision FROM objects"
+                ):
+                    target_conn.execute(
+                        "INSERT OR REPLACE INTO objects (id, name, object_type, variant, revision) "
+                        "VALUES (?, ?, ?, ?, ?)",
+                        tuple(row),
+                    )
+                    counts["objects"] += 1
+            if "configurations" in present:
+                for row in src.execute(
+                    "SELECT id, label, units, device_id, case_boot_id, cable_id, cradle_id, "
+                    "orientation, charging_required, connector_type, is_active_desk, revision "
+                    "FROM configurations"
+                ):
+                    target_conn.execute(
+                        "INSERT OR REPLACE INTO configurations (id, label, units, device_id, "
+                        "case_boot_id, cable_id, cradle_id, orientation, charging_required, "
+                        "connector_type, is_active_desk, revision) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                        tuple(row),
+                    )
+                    counts["configurations"] += 1
+            if "listings" in present:
+                for row in src.execute(
+                    "SELECT id, revision, title, source_kind, raw_text, raw_input_ref, extracted_json, created_at "
+                    "FROM listings"
+                ):
+                    target_conn.execute(
+                        "INSERT OR REPLACE INTO listings (id, revision, title, source_kind, raw_text, "
+                        "raw_input_ref, extracted_json, created_at) VALUES (?,?,?,?,?,?,?,?)",
+                        tuple(row),
+                    )
+                    counts["listings"] += 1
+            if "evidence" in present:
+                for row in src.execute(
+                    "SELECT id, predicate, dependencies_json, value_json, unit, stated_uncertainty_mm, "
+                    "applied_source_bound_mm, source, source_phrase, read_label, variant_id, status, "
+                    "observed_at, seq FROM evidence"
+                ):
+                    target_conn.execute(
+                        "INSERT OR REPLACE INTO evidence (id, predicate, dependencies_json, value_json, "
+                        "unit, stated_uncertainty_mm, applied_source_bound_mm, source, source_phrase, "
+                        "read_label, variant_id, status, observed_at, seq) "
+                        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        tuple(row),
+                    )
+                    counts["evidence"] += 1
     finally:
         src.close()
     return counts
@@ -521,3 +534,79 @@ def latest_valid_evidence_mm(
         return None, None, None
     val = json.loads(row["value_json"])
     return (float(val) if val is not None else None), row["stated_uncertainty_mm"], row["id"]
+
+
+def paired_trial_report(conn: sqlite3.Connection) -> dict:
+    """Summarize coupon vs. promoted full-part fit outcomes and template demand.
+
+    Explicitly flags any discrepancy where a coupon passed (`PASS`) but the
+    promoted full part failed (`FAIL` or `NEEDS_ADJUSTMENT`).
+    """
+    trials = list_print_trials(conn)
+    trials_by_id = {t.id: t for t in trials}
+
+    build_rows = conn.execute(
+        "SELECT id, template_name, template_version, source_coupon_trial_id, manifest_json "
+        "FROM part_builds ORDER BY created_at ASC, rowid ASC"
+    ).fetchall()
+    builds_by_id: dict[str, dict] = {}
+    for r in build_rows:
+        manifest = BuildManifest.model_validate(upgrade_manifest_dict(json.loads(r["manifest_json"])))
+        builds_by_id[r["id"]] = {
+            "build_id": r["id"],
+            "template_name": r["template_name"],
+            "template_version": r["template_version"],
+            "source_coupon_trial_id": r["source_coupon_trial_id"],
+            "fit_readiness": manifest.fit_readiness,
+            "print_condition_mismatches": manifest.print_condition_mismatches,
+            "geometry_mismatches": manifest.geometry_mismatches,
+        }
+
+    paired_outcomes: list[dict] = []
+    discrepancy_count = 0
+    for trial in trials:
+        if trial.artifact_role != "full_part":
+            continue
+        b_info = builds_by_id.get(trial.part_build_id, {})
+        src_coupon_id = b_info.get("source_coupon_trial_id")
+        src_coupon = trials_by_id.get(src_coupon_id) if src_coupon_id else None
+        discrepancy = bool(
+            src_coupon is not None
+            and src_coupon.verdict == "PASS"
+            and trial.verdict != "PASS"
+        )
+        if discrepancy:
+            discrepancy_count += 1
+        paired_outcomes.append(
+            {
+                "full_part_trial_id": trial.id,
+                "full_part_build_id": trial.part_build_id,
+                "full_part_verdict": trial.verdict,
+                "full_part_observations": {
+                    "seats_fully": trial.seats_fully,
+                    "play_removed": trial.play_removed,
+                    "removable_by_hand": trial.removable_by_hand,
+                },
+                "source_coupon_trial_id": src_coupon_id,
+                "source_coupon_variant": src_coupon.variant_label if src_coupon else None,
+                "source_coupon_verdict": src_coupon.verdict if src_coupon else None,
+                "coupon_passed_full_part_failed": discrepancy,
+                "print_condition_mismatches": b_info.get("print_condition_mismatches", []),
+                "geometry_mismatches": b_info.get("geometry_mismatches", []),
+            }
+        )
+
+    unsupported_rows = conn.execute(
+        "SELECT COALESCE(part_type, 'unspecified') AS part_type, COUNT(*) AS cnt "
+        "FROM unsupported_requests GROUP BY COALESCE(part_type, 'unspecified') ORDER BY cnt DESC"
+    ).fetchall()
+
+    return {
+        "total_builds": len(builds_by_id),
+        "total_coupon_trials": sum(1 for t in trials if t.artifact_role == "coupon"),
+        "total_full_part_trials": sum(1 for t in trials if t.artifact_role == "full_part"),
+        "legacy_inconsistent_trials": [t.id for t in trials if t.legacy_unvalidated],
+        "coupon_to_full_part_discrepancies": discrepancy_count,
+        "paired_outcomes": paired_outcomes,
+        "unsupported_request_counts": {r["part_type"]: int(r["cnt"]) for r in unsupported_rows},
+    }

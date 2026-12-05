@@ -93,6 +93,33 @@ def test_import_from_compatibility_passport_sqlite(tmp_path: Path):
         forge_conn.close()
 
 
+def test_import_passport_handles_missing_file_and_minimal_tables(tmp_path: Path):
+    forge_conn = connect(tmp_path / "forge.db")
+    try:
+        missing = tmp_path / "does_not_exist.db"
+        with pytest.raises(FileNotFoundError):
+            import_compatibility_passport(forge_conn, missing)
+        assert not missing.exists()
+
+        # Minimal DB with only objects + evidence (no configurations/listings tables)
+        min_db = tmp_path / "minimal_passport.db"
+        raw = sqlite3.connect(min_db)
+        with raw:
+            raw.execute(
+                "CREATE TABLE objects (id TEXT PRIMARY KEY, name TEXT NOT NULL, "
+                "object_type TEXT NOT NULL, variant TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1)"
+            )
+            raw.execute(
+                "INSERT INTO objects (id, name, object_type, variant) VALUES ('o1', 'Phone', 'device', 'std')"
+            )
+        raw.close()
+
+        counts = import_compatibility_passport(forge_conn, min_db)
+        assert counts == {"objects": 1, "configurations": 0, "listings": 0, "evidence": 0}
+    finally:
+        forge_conn.close()
+
+
 def test_coupon_and_full_part_trials_recorded_separately(tmp_path: Path):
     conn = connect(tmp_path / "forge.db")
     try:

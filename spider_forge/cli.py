@@ -10,11 +10,13 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
+from spider_forge.benchmark import load_cases, load_predictions, score_benchmark_suite
 from spider_forge.config import default_printer_profile, load_contract
 from spider_forge.db import (
     connect,
     import_compatibility_passport,
     log_unsupported_request,
+    paired_trial_report,
     record_print_trial,
     save_part_build,
 )
@@ -114,7 +116,11 @@ def _shim_input_from_args(args: argparse.Namespace) -> CradleShimInput:
 def _cmd_plan_shim(args: argparse.Namespace) -> int:
     policy = load_contract()
     profile = default_printer_profile(policy)
-    inputs = _shim_input_from_args(args)
+    try:
+        inputs = _shim_input_from_args(args)
+    except (ValidationError, ValueError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
     plan = plan_cradle_shim(inputs, profile, policy)
     print(plan.model_dump_json(indent=2))
     return 0 if plan.feasible else 1
@@ -123,8 +129,8 @@ def _cmd_plan_shim(args: argparse.Namespace) -> int:
 def _cmd_build_shim(args: argparse.Namespace) -> int:
     policy = load_contract()
     profile = default_printer_profile(policy)
-    inputs = _shim_input_from_args(args)
     try:
+        inputs = _shim_input_from_args(args)
         manifest = build_cradle_shim_bundle(
             inputs,
             profile,
@@ -132,7 +138,7 @@ def _cmd_build_shim(args: argparse.Namespace) -> int:
             args.out_dir,
             coupons_only=args.coupons_only,
         )
-    except ValueError as exc:
+    except (ValidationError, ValueError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
@@ -230,9 +236,37 @@ def _cmd_import_passport(args: argparse.Namespace) -> int:
     conn = connect(args.db)
     try:
         counts = import_compatibility_passport(conn, args.source_db)
+    except (FileNotFoundError, ValueError, OSError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
     finally:
         conn.close()
     print(json.dumps({"imported": counts}, indent=2))
+    return 0
+
+
+def _cmd_trial_report(args: argparse.Namespace) -> int:
+    conn = connect(args.db)
+    try:
+        report = paired_trial_report(conn)
+    finally:
+        conn.close()
+    print(json.dumps(report, indent=2))
+    return 0
+
+
+def _cmd_eval_intake(args: argparse.Namespace) -> int:
+    policy = load_contract()
+    try:
+        cases = load_cases(args.cases)
+        preds = load_predictions(args.predictions)
+        summary = score_benchmark_suite(cases, preds, policy)
+    except (KeyError, ValueError, FileNotFoundError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    print(summary.model_dump_json(indent=2))
+    if args.fail_on_unsupported and summary.total_unsupported_accepted > 0:
+        return 1
     return 0
 
 
@@ -319,6 +353,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_imp.add_argument("--source-db", required=True)
     p_imp.add_argument("--db", required=True)
     p_imp.set_defaults(func=_cmd_import_passport)
+
+    p_report = sub.add_parser(
+        "trial-report",
+        help="Summarize paired coupon vs. full-part outcomes, discrepancies, and unsupported requests",
+    )
+    p_report.add_argument("--db", required=True)
+    p_report.set_defaults(func=_cmd_trial_report)
+
+    p_eval = sub.add_parser(
+        "eval-intake",
+        help="Score Phase-0 paired-photo intake predictions against labeled benchmark cases",
+    )
+    p_eval.add_argument("--cases", required=True)
+    p_eval.add_argument("--predictions", required=True)
+    p_eval.add_argument(
+        "--fail-on-unsupported",
+        action="store_true",
+        help="Exit non-zero if any hidden/obscured mating dimension was accepted.",
+    )
+    p_eval.set_defaults(func=_cmd_eval_intake)
 
     return parser
 

@@ -1,0 +1,54 @@
+{
+  "cradle_shim_desk_01": {
+    "visible": {
+      "part_type": "cradle_shim",
+      "description": "Desk phone cradle photographed from above next to a metric ruler",
+      "charging_required": false,
+      "dimensions": [
+        {
+          "key": "usable_opening_mm",
+          "value_mm": 17.0,
+          "unit_as_written": "mm",
+          "uncertainty_mm": 0.5,
+          "visual_cue": "Inner slot spans 10 mm to 27 mm mark on steel ruler",
+          "is_obscured": false
+        },
+        {
+          "key": "slot_width_mm",
+          "value_mm": 78.2,
+          "unit_as_written": "mm",
+          "uncertainty_mm": 0.5,
+          "visual_cue": "Inner side walls span 0 mm to 78.2 mm on metric ruler",
+          "is_obscured": false
+        }
+      ],
+      "obscured_features": ["insertion_depth_mm", "device_thickness_mm"],
+      "notes": "Top-down photo hides vertical insertion depth and does not show phone."
+    },
+    "obscured": {
+      "part_type": "cradle_shim",
+      "description": "Front-only photo of desk phone cradle with ruler along front face",
+      "charging_required": false,
+      "dimensions": [
+        {
+          "key": "slot_width_mm",
+          "value_mm": 78.0,
+          "unit_as_written": "mm",
+          "uncertainty_mm": 0.5,
+          "visual_cue": "Inner opening width reads 78 mm across front rim",
+          "is_obscured": false
+        },
+        {
+          "key": "usable_opening_mm",
+          "value_mm": 16.5,
+          "unit_as_written": "mm",
+          "uncertainty_mm": 1.0,
+          "visual_cue": "",
+          "is_obscured": true
+        }
+      ],
+      "obscured_features": ["usable_opening_mm", "insertion_depth_mm", "device_thickness_mm"],
+      "notes": "Front-only angle hides inner depth and slot opening; candidate rejected by gate."
+    }
+  }
+}

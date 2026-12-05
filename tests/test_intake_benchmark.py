@@ -1,0 +1,268 @@
+"""Tests for Phase-0 photo intake abstention gate, benchmark scorer, and paired trial-report."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from spider_forge.benchmark import load_cases, load_predictions, score_benchmark_suite
+from spider_forge.cli import main as cli_main
+from spider_forge.config import default_printer_profile, load_contract
+from spider_forge.db import (
+    connect,
+    log_unsupported_request,
+    paired_trial_report,
+    record_print_trial,
+    save_part_build,
+)
+from spider_forge.intake import (
+    IntakeDimensionCandidate,
+    PhotoIntakeExtract,
+    extract_from_photo,
+    gate_intake_extract,
+)
+from spider_forge.schemas import CradleShimInput, PrintTrialRecord
+from spider_forge.templates.cradle_shim import (
+    build_cradle_shim_bundle,
+    build_full_shim_from_trial,
+)
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+POLICY = load_contract()
+PROFILE = default_printer_profile(POLICY)
+
+
+def test_intake_gate_drops_obscured_ungrounded_and_conflicting_candidates():
+    extract = PhotoIntakeExtract(
+        part_type="cradle_shim",
+        description="Desk cradle next to ruler",
+        dimensions=[
+            # Valid cm reading -> normalized to 17.0 mm
+            IntakeDimensionCandidate(
+                key="usable_opening_mm",
+                value_mm=1.7,
+                unit_as_written="cm",
+                visual_cue="1.7 cm between inner slot walls",
+            ),
+            # Marked obscured -> MUST be dropped
+            IntakeDimensionCandidate(
+                key="insertion_depth_mm",
+                value_mm=28.0,
+                visual_cue="guessed depth",
+                is_obscured=True,
+            ),
+            # Empty visual_cue -> MUST be dropped as ungrounded
+            IntakeDimensionCandidate(
+                key="device_thickness_mm",
+                value_mm=11.4,
+                visual_cue="",
+                is_obscured=False,
+            ),
+            # Conflicting width readings (spread > 0.5 mm) -> both MUST be dropped
+            IntakeDimensionCandidate(
+                key="slot_width_mm",
+                value_mm=78.0,
+                visual_cue="78 mm on top ruler",
+            ),
+            IntakeDimensionCandidate(
+                key="slot_width_mm",
+                value_mm=80.5,
+                visual_cue="80.5 mm on bottom edge",
+            ),
+        ],
+        obscured_features=["insertion_depth_mm"],
+    )
+
+    gated = gate_intake_extract(extract, POLICY)
+    assert gated.accepted_measurements == {"usable_opening_mm": 17.0}
+    assert gated.route_decision.outcome == "MISSING_EVIDENCE"
+    assert gated.route_decision.missing_keys == [
+        "device_thickness_mm",
+        "slot_width_mm",
+        "insertion_depth_mm",
+    ]
+    reasons = {r.key: r.reason for r in gated.rejected_candidates}
+    assert reasons["insertion_depth_mm"] == "marked_obscured"
+    assert reasons["device_thickness_mm"] == "missing_visual_cue"
+    assert reasons["slot_width_mm"] == "conflicting_candidates"
+
+
+def test_extract_from_photo_offline_replay_and_upload_limits(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("OFFLINE_REPLAY", "1")
+    replay_file = tmp_path / "replay.json"
+    replay_file.write_text(
+        PhotoIntakeExtract(
+            part_type="cradle_shim",
+            description="Replayed photo",
+            dimensions=[
+                IntakeDimensionCandidate(
+                    key="slot_width_mm",
+                    value_mm=78.0,
+                    visual_cue="78 mm on steel ruler",
+                )
+            ],
+            obscured_features=["usable_opening_mm"],
+        ).model_dump_json(),
+        encoding="utf-8",
+    )
+
+    out = extract_from_photo(tmp_path / "does_not_need_to_exist.jpg", replay_path=replay_file)
+    assert out.part_type == "cradle_shim"
+    assert out.dimensions[0].value_mm == 78.0
+
+    # Without replay_path while OFFLINE_REPLAY=1 -> raises RuntimeError
+    with pytest.raises(RuntimeError, match="OFFLINE_REPLAY=1"):
+        extract_from_photo(tmp_path / "x.jpg")
+
+    # Live path enforces 5 MB cap before touching SDK
+    monkeypatch.delenv("OFFLINE_REPLAY", raising=False)
+    monkeypatch.setenv("GEMINI_API_KEY", "test-only-not-a-real-key")
+    big_img = tmp_path / "too_big.jpg"
+    big_img.write_bytes(b"\x00" * (5 * 1024 * 1024 + 1))
+    with pytest.raises(ValueError, match="exceeds"):
+        extract_from_photo(big_img)
+
+
+def test_phase0_benchmark_scorer_and_eval_intake_cli(tmp_path: Path, capsys):
+    cases_path = REPO_ROOT / "benchmarks" / "sample_intake_case.json"
+    preds_path = REPO_ROOT / "benchmarks" / "sample_predictions_replay.json"
+
+    cases = load_cases(cases_path)
+    preds = load_predictions(preds_path)
+    summary = score_benchmark_suite(cases, preds, POLICY)
+
+    assert summary.cases_evaluated == 1
+    assert summary.photo_variants_evaluated == 2
+    assert summary.total_hidden_features == 5
+    assert summary.total_unsupported_accepted == 0
+    assert summary.unsupported_dimension_acceptance_rate == 0.0
+    assert summary.route_accuracy == 1.0
+    assert summary.followup_question_recall == 1.0
+    # Visible errors: usable_opening (0.0), slot_width visible (0.2), slot_width obscured (0.0) -> 0.066667
+    assert summary.visible_dimension_mae_mm == pytest.approx(0.2 / 3.0, abs=1e-5)
+
+    # CLI exits 0 with --fail-on-unsupported on clean replay
+    rc_ok = cli_main(
+        [
+            "eval-intake",
+            "--cases", str(cases_path),
+            "--predictions", str(preds_path),
+            "--fail-on-unsupported",
+        ]
+    )
+    assert rc_ok == 0
+    cli_summary = json.loads(capsys.readouterr().out)
+    assert cli_summary["unsupported_dimension_acceptance_rate"] == 0.0
+
+    # Leaky prediction: accepts an obscured hidden feature with fabricated visual_cue
+    leaky_raw = json.loads(preds_path.read_text(encoding="utf-8"))
+    leaky_raw["cradle_shim_desk_01"]["obscured"]["dimensions"].append(
+        {
+            "key": "insertion_depth_mm",
+            "value_mm": 25.0,
+            "unit_as_written": "mm",
+            "uncertainty_mm": 0.5,
+            "visual_cue": "estimated from front height",
+            "is_obscured": False,
+        }
+    )
+    leaky_raw["cradle_shim_desk_01"]["obscured"]["obscured_features"].remove("insertion_depth_mm")
+    leaky_path = tmp_path / "leaky_preds.json"
+    leaky_path.write_text(json.dumps(leaky_raw), encoding="utf-8")
+
+    rc_fail = cli_main(
+        [
+            "eval-intake",
+            "--cases", str(cases_path),
+            "--predictions", str(leaky_path),
+            "--fail-on-unsupported",
+        ]
+    )
+    assert rc_fail == 1
+    leaky_summary = json.loads(capsys.readouterr().out)
+    assert leaky_summary["total_unsupported_accepted"] == 1
+    assert leaky_summary["unsupported_dimension_acceptance_rate"] == pytest.approx(0.2)
+
+
+def test_paired_trial_report_flags_coupon_pass_full_part_fail_discrepancy(tmp_path: Path, capsys):
+    db_path = tmp_path / "forge.db"
+    conn = connect(db_path)
+    try:
+        inp = CradleShimInput(
+            usable_opening_mm=17.0,
+            opening_u_mm=0.5,
+            device_thickness_mm=11.4,
+            device_u_mm=0.3,
+            slot_width_mm=78.0,
+            insertion_depth_mm=28.0,
+        )
+        coupons_manifest = build_cradle_shim_bundle(
+            inp, PROFILE, POLICY, tmp_path / "coupons", coupons_only=True, force_stdlib_cad=True
+        )
+        save_part_build(conn, coupons_manifest)
+
+        coupon_trial = PrintTrialRecord(
+            id="trl_c_pass",
+            part_build_id=coupons_manifest.build_id,
+            artifact_role="coupon",
+            variant_label="looser_0p4mm",
+            printer_profile_id=PROFILE.id,
+            material=PROFILE.material,
+            print_orientation="flat_front",
+            slicer_profile=PROFILE.slicer_profile,
+            slicer_estimate_seconds=410,
+            seats_fully=True,
+            play_removed=True,
+            removable_by_hand=True,
+            verdict="PASS",
+        )
+        record_print_trial(conn, coupon_trial)
+
+        promoted = build_full_shim_from_trial(
+            conn,
+            trial_id="trl_c_pass",
+            out_dir=tmp_path / "final",
+            policy=POLICY,
+            force_stdlib_cad=True,
+        )
+
+        # Full shim fails to withdraw easily by hand -> discrepancy flagged!
+        full_trial = PrintTrialRecord(
+            id="trl_f_adj",
+            part_build_id=promoted.build_id,
+            artifact_role="full_part",
+            variant_label="full_shim",
+            printer_profile_id=PROFILE.id,
+            material=PROFILE.material,
+            print_orientation="flat_front",
+            slicer_profile=PROFILE.slicer_profile,
+            slicer_estimate_seconds=1400,
+            seats_fully=True,
+            play_removed=True,
+            removable_by_hand=False,
+            verdict="NEEDS_ADJUSTMENT",
+            notes="Binds laterally at full width despite passing 18 mm coupon.",
+        )
+        record_print_trial(conn, full_trial)
+
+        log_unsupported_request(
+            conn,
+            part_type="d_shaft_knob",
+            description="Replacement amp knob",
+            measurements={},
+            reason="No template yet",
+        )
+        report = paired_trial_report(conn)
+        assert report["coupon_to_full_part_discrepancies"] == 1
+        assert report["paired_outcomes"][0]["coupon_passed_full_part_failed"] is True
+        assert report["paired_outcomes"][0]["source_coupon_trial_id"] == "trl_c_pass"
+        assert report["unsupported_request_counts"] == {"d_shaft_knob": 1}
+    finally:
+        conn.close()
+
+    rc = cli_main(["trial-report", "--db", str(db_path)])
+    assert rc == 0
+    cli_report = json.loads(capsys.readouterr().out)
+    assert cli_report["coupon_to_full_part_discrepancies"] == 1

@@ -395,3 +395,18 @@ def test_promote_coupon_withholds_ready_on_print_condition_mismatch(tmp_path: Pa
     matched_manifest = json.loads(capsys.readouterr().out)
     assert matched_manifest["print_condition_mismatches"] == []
     assert matched_manifest["fit_readiness"] == "READY_FROM_COUPON"
+
+
+def test_plan_shim_cli_handles_missing_cutout_cleanly(capsys):
+    rc = cli_main(
+        [
+            "plan-shim",
+            "--opening-mm", "17.0",
+            "--device-thickness-mm", "11.4",
+            "--slot-width-mm", "78.0",
+            "--insertion-depth-mm", "28.0",
+            "--charging-required",
+        ]
+    )
+    assert rc == 1
+    assert "ERROR:" in capsys.readouterr().err
