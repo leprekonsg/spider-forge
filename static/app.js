@@ -895,6 +895,129 @@ function renderGateCertificate(artifact) {
   );
 
   wrap.replaceChildren(el("table", { className: "data-table" }, [thead, el("tbody", {}, rows)]));
+  renderVirtualJudgePanel(artifact);
+}
+
+function renderVirtualJudgePanel(artifact) {
+  const body = document.getElementById("virtual-judge-body");
+  if (!body) return;
+  const vc = artifact && artifact.gate_report ? artifact.gate_report.visual_critique : null;
+  if (!vc) {
+    body.replaceChildren(
+      el("p", {
+        className: "helper-text",
+        text: "No virtual judge critique recorded for this artifact yet. Click Run Virtual Judge to render a 4-view cross-section plate and run synthetic mating checks.",
+      })
+    );
+    return;
+  }
+
+  const vCls = vc.verdict === "PASS" ? "badge ok" : vc.verdict === "WARN" ? "badge warn" : "badge err";
+  const nodes = [
+    el("div", { className: "judge-header-strip" }, [
+      el("span", { className: vCls, text: `VIRTUAL JUDGE: ${vc.verdict || "ADVISORY"}` }),
+      el("span", { className: "badge neutral", text: "ADVISORY ONLY" }),
+      vc.model ? el("span", { className: "metric-chip", text: vc.model }) : null,
+      vc.assembly_passed !== null && vc.assembly_passed !== undefined
+        ? el("span", {
+            className: badgeClass(Boolean(vc.assembly_passed)),
+            text: vc.assembly_passed ? "ASSEMBLY: CLEAR" : "ASSEMBLY: COLLISION",
+          })
+        : null,
+    ]),
+  ];
+
+  if (vc.summary) {
+    nodes.push(el("p", { className: "judge-summary", text: vc.summary }));
+  }
+
+  if (artifact.render_plate_url) {
+    nodes.push(
+      el("div", { className: "judge-plate-wrap" }, [
+        el("img", {
+          className: "judge-plate-img",
+          src: `${artifact.render_plate_url}?v=${encodeURIComponent(vc.model || "plate")}`,
+          alt: `4-view engineering inspection plate for ${artifact.label}`,
+        }),
+      ])
+    );
+  }
+
+  const rubricEntries = vc.rubric ? Object.entries(vc.rubric) : [];
+  if (rubricEntries.length) {
+    nodes.push(
+      el(
+        "ul",
+        { className: "judge-rubric-list" },
+        rubricEntries.map(([k, v]) =>
+          el("li", {}, [
+            el("span", { className: "mono judge-rubric-key", text: k }),
+            el("span", { text: ` — ${v}` }),
+          ])
+        )
+      )
+    );
+  }
+
+  if (vc.flags && vc.flags.length) {
+    nodes.push(
+      el("div", { className: "alert-stack" }, vc.flags.map((f) => el("div", { className: "notice warn", text: `Flag: ${f}` })))
+    );
+  }
+
+  if (vc.cannot_verify_without_printer && vc.cannot_verify_without_printer.length) {
+    nodes.push(
+      el("p", {
+        className: "helper-text judge-limits",
+        text: `Still requires physical print: ${vc.cannot_verify_without_printer.join(" · ")}`,
+      })
+    );
+  }
+
+  body.replaceChildren(...nodes);
+}
+
+async function runVirtualJudgeForActiveArtifact() {
+  if (!state.activeBuild || !state.activeArtifactLabel) {
+    setBanner("warn", "Build and select an artifact before running Virtual Judge.");
+    return;
+  }
+  const buildId = state.activeBuild.build_id;
+  const artifactLabel = state.activeArtifactLabel;
+  const btn = document.getElementById("btn-run-judge");
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "Judging…";
+  }
+  try {
+    const res = await apiJson(`/api/builds/${encodeURIComponent(buildId)}/judge`, {
+      method: "POST",
+      body: JSON.stringify({ artifact_label: artifactLabel, offline: false }),
+    });
+    const updatedBuild = res.build;
+    state.builds = state.builds.map((b) => (b.build_id === updatedBuild.build_id ? updatedBuild : b));
+    if (state.activeBuild && state.activeBuild.build_id === updatedBuild.build_id) {
+      state.activeBuild = updatedBuild;
+      const art =
+        updatedBuild.artifacts.find((a) => a.label === state.activeArtifactLabel) ||
+        updatedBuild.artifacts[0];
+      if (art) {
+        renderGateCertificate(art);
+      }
+    }
+    const modeNote = res.offline_used ? "deterministic offline mode" : res.critique.model || "Gemini";
+    setBanner(
+      res.critique.verdict === "FAIL" ? "err" : res.critique.verdict === "WARN" ? "warn" : "ok",
+      `Virtual Judge (${modeNote}) for ${artifactLabel}: ${res.critique.verdict} (advisory only).`
+    );
+  } catch (err) {
+    setBanner("err", `Virtual Judge failed: ${err.message}`);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "Run Virtual Judge";
+    }
+  }
 }
 
 async function loadArtifactPreview(build, artifact) {
@@ -2101,6 +2224,13 @@ function setupEvents() {
   document.getElementById("btn-reset-cam").addEventListener("click", () => {
     animateCameraTo(0.68, 0.46, 1.0, "iso");
   });
+
+  const btnJudge = document.getElementById("btn-run-judge");
+  if (btnJudge) {
+    btnJudge.addEventListener("click", () => {
+      runVirtualJudgeForActiveArtifact();
+    });
+  }
 
   window.addEventListener("resize", () => {
     renderStl();

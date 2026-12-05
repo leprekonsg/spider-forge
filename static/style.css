@@ -1582,3 +1582,63 @@ input::placeholder {
     color: var(--ink-muted);
   }
 }
+
+.virtual-judge-box {
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--rule);
+}
+
+.judge-actions {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.judge-header-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  margin-bottom: 8px;
+}
+
+.judge-summary {
+  margin: 0 0 10px 0;
+  font-size: 0.84rem;
+  color: var(--ink-body);
+  line-height: 1.45;
+}
+
+.judge-plate-wrap {
+  margin: 8px 0 10px 0;
+  border: 1px solid var(--rule);
+  border-radius: var(--radius-control);
+  overflow: hidden;
+  background: #f7f5f0;
+}
+
+.judge-plate-img {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+.judge-rubric-list {
+  margin: 8px 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 0.8rem;
+  color: var(--ink-body);
+}
+
+.judge-rubric-key {
+  font-weight: 600;
+  color: var(--ink-strong);
+}
+
+.judge-limits {
+  margin-top: 8px;
+}

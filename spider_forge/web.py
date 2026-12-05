@@ -44,6 +44,7 @@ from spider_forge.db import (
     record_measurement_evidence,
     record_print_trial,
     save_part_build,
+    update_part_build_manifest,
     upsert_printer_profile,
 )
 from spider_forge.intake import (
@@ -53,6 +54,7 @@ from spider_forge.intake import (
     extract_from_photo_bytes,
     gate_intake_extract,
 )
+from spider_forge.virtual_judge import judge_artifact
 from spider_forge.router import route_request
 from spider_forge.schemas import (
     ArtifactRole,
@@ -158,6 +160,11 @@ class PromoteRequest(BaseModel):
     slicer_profile: str | None = None
 
 
+class JudgeBuildRequest(BaseModel):
+    artifact_label: str | None = None
+    offline: bool = False
+
+
 def _media_type_for(filename: str) -> str:
     lower = filename.lower()
     if lower.endswith(".stl"):
@@ -166,6 +173,8 @@ def _media_type_for(filename: str) -> str:
         return "application/step"
     if lower.endswith(".json"):
         return "application/json"
+    if lower.endswith(".png"):
+        return "image/png"
     return "application/octet-stream"
 
 
@@ -176,7 +185,12 @@ def _allowed_files_for_manifest(manifest: BuildManifest, base_dir: Path) -> dict
     manifest_dir: Path | None = None
 
     for art in manifest.artifacts:
-        for raw_path in (art.stl_path, art.step_path):
+        plate_path = (
+            art.gate_report.visual_critique.render_plate_path
+            if art.gate_report.visual_critique is not None
+            else None
+        )
+        for raw_path in (art.stl_path, art.step_path, plate_path):
             if not raw_path:
                 continue
             p = Path(raw_path).resolve()
@@ -208,6 +222,15 @@ def _serialize_build_for_ui(manifest: BuildManifest, base_dir: Path) -> dict:
             )
         else:
             art["step_url"] = None
+        vc = (art.get("gate_report") or {}).get("visual_critique")
+        plate_path = vc.get("render_plate_path") if isinstance(vc, dict) else None
+        if plate_path:
+            plate_name = Path(plate_path).name
+            art["render_plate_url"] = (
+                f"/api/artifacts/{manifest.build_id}/{plate_name}" if plate_name in allowed else None
+            )
+        else:
+            art["render_plate_url"] = None
     data["manifest_url"] = (
         f"/api/artifacts/{manifest.build_id}/manifest.json"
         if "manifest.json" in allowed
@@ -699,6 +722,70 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
         finally:
             conn.close()
         return JSONResponse(_serialize_build_for_ui(manifest, resolved_dir))
+
+    @app.post("/api/builds/{build_id}/judge")
+    def api_judge_build(build_id: str, req: JudgeBuildRequest):
+        if BUILD_ID_RE.fullmatch(build_id) is None:
+            raise HTTPException(status_code=400, detail="Invalid build_id format.")
+        conn = connect(db_path)
+        try:
+            manifest = get_part_build(conn, build_id)
+            if manifest is None:
+                raise HTTPException(status_code=404, detail="Build not found.")
+            if req.artifact_label:
+                target = next((a for a in manifest.artifacts if a.label == req.artifact_label), None)
+                if target is None:
+                    raise HTTPException(
+                        status_code=404,
+                        detail=f"Artifact '{req.artifact_label}' not found in build '{build_id}'.",
+                    )
+            else:
+                if not manifest.artifacts:
+                    raise HTTPException(status_code=400, detail="Build has no compiled artifacts.")
+                target = manifest.artifacts[0]
+
+            use_offline = req.offline or not gemini_api_key() or offline_replay()
+            try:
+                res = judge_artifact(manifest, target, offline=use_offline)
+            except (ValueError, RuntimeError, FileNotFoundError) as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+            updated_artifacts = [
+                art.model_copy(
+                    update={
+                        "gate_report": art.gate_report.model_copy(
+                            update={"visual_critique": res.critique}
+                        )
+                    }
+                )
+                if art.label == target.label
+                else art
+                for art in manifest.artifacts
+            ]
+            updated_manifest = manifest.model_copy(update={"artifacts": updated_artifacts})
+            update_part_build_manifest(conn, updated_manifest)
+            manifest_disk = Path(target.stl_path).parent / "manifest.json"
+            if manifest_disk.parent.is_dir():
+                manifest_disk.write_text(
+                    updated_manifest.model_dump_json(indent=2), encoding="utf-8"
+                )
+        finally:
+            conn.close()
+
+        serialized = _serialize_build_for_ui(updated_manifest, resolved_dir)
+        judged_art = next(
+            (a for a in serialized["artifacts"] if a["label"] == target.label),
+            serialized["artifacts"][0],
+        )
+        return JSONResponse(
+            {
+                "build": serialized,
+                "artifact_label": target.label,
+                "offline_used": use_offline,
+                "critique": res.critique.model_dump(mode="json"),
+                "render_plate_url": judged_art.get("render_plate_url"),
+            }
+        )
 
     @app.get("/api/artifacts/{build_id}/{filename}")
     def api_download_artifact(build_id: str, filename: str):

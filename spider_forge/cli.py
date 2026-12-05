@@ -33,8 +33,10 @@ from spider_forge.db import (
     record_measurement_evidence,
     record_print_trial,
     save_part_build,
+    update_part_build_manifest,
 )
 from spider_forge.intake import extract_from_photo, gate_intake_extract
+from spider_forge.virtual_judge import judge_artifact
 from spider_forge.passport_bridge import (
     cradle_shim_input_from_hydration,
     extract_cradle_request_from_passport,
@@ -639,6 +641,64 @@ def _cmd_batch_intake(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_judge_build(args: argparse.Namespace) -> int:
+    """Run printer-free Virtual Judge (4-view STL plate + assembly check + advisory VLM rubric)."""
+    conn = connect(args.db)
+    try:
+        manifest = get_part_build(conn, args.build_id)
+        if manifest is None:
+            print(f"ERROR: Build '{args.build_id}' not found in {args.db}.", file=sys.stderr)
+            return 1
+        if args.artifact:
+            targets = [a for a in manifest.artifacts if a.label == args.artifact]
+            if not targets:
+                valid = [a.label for a in manifest.artifacts]
+                print(
+                    f"ERROR: Artifact '{args.artifact}' not found in build '{args.build_id}'. "
+                    f"Valid: {valid}",
+                    file=sys.stderr,
+                )
+                return 1
+        else:
+            targets = manifest.artifacts[:1]
+
+        results = []
+        updated_artifacts = list(manifest.artifacts)
+        for target in targets:
+            res = judge_artifact(
+                manifest,
+                target,
+                source_photo_path=args.source_photo,
+                offline=args.offline,
+                model=args.model,
+                thinking_level=args.thinking_level,
+            )
+            results.append(res.model_dump(mode="json"))
+            for i, art in enumerate(updated_artifacts):
+                if art.label == target.label:
+                    updated_artifacts[i] = art.model_copy(
+                        update={
+                            "gate_report": art.gate_report.model_copy(
+                                update={"visual_critique": res.critique}
+                            )
+                        }
+                    )
+        updated_manifest = manifest.model_copy(update={"artifacts": updated_artifacts})
+        update_part_build_manifest(conn, updated_manifest)
+        if updated_artifacts:
+            manifest_disk = Path(updated_artifacts[0].stl_path).parent / "manifest.json"
+            if manifest_disk.parent.is_dir():
+                manifest_disk.write_text(updated_manifest.model_dump_json(indent=2), encoding="utf-8")
+    except (ValueError, RuntimeError, FileNotFoundError, OSError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        conn.close()
+
+    print(json.dumps(results[0] if len(results) == 1 else results, indent=2))
+    return 0
+
+
 def _cmd_serve(args: argparse.Namespace) -> int:
     import uvicorn
 
@@ -831,6 +891,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_batch.add_argument("--score", action="store_true")
     p_batch.add_argument("--fail-on-unsupported", action="store_true")
     p_batch.set_defaults(func=_cmd_batch_intake)
+
+    p_judge = sub.add_parser(
+        "judge-build",
+        help="Run printer-free Virtual Judge (4-view STL plate + assembly check + advisory Gemini rubric)",
+    )
+    p_judge.add_argument("--db", required=True)
+    p_judge.add_argument("--build-id", required=True)
+    p_judge.add_argument("--artifact", default=None, help="Artifact label to judge (defaults to first artifact)")
+    p_judge.add_argument("--source-photo", default=None, help="Optional reference photo of the real object")
+    p_judge.add_argument("--offline", action="store_true", help="Run deterministic render + assembly check only")
+    p_judge.add_argument("--model", default=None, help="Gemini model override (default: MODEL_EXTRACT or gemini-4-hydrogen)")
+    p_judge.add_argument("--thinking-level", default=None, help="Thinking level override (default: THINKING_EXTRACT or low)")
+    p_judge.set_defaults(func=_cmd_judge_build)
 
     p_serve = sub.add_parser("serve", help="Run the minimal local Spider Forge FastAPI workbench")
     p_serve.add_argument("--host", default="127.0.0.1")

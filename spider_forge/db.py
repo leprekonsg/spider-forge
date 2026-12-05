@@ -377,6 +377,15 @@ def save_part_build(conn: sqlite3.Connection, manifest: BuildManifest) -> str:
     return manifest.build_id
 
 
+def update_part_build_manifest(conn: sqlite3.Connection, manifest: BuildManifest) -> None:
+    """Update stored manifest JSON in place (preserves created_at and foreign-key references)."""
+    with conn:
+        conn.execute(
+            "UPDATE part_builds SET manifest_json = ? WHERE id = ?",
+            (manifest.model_dump_json(), manifest.build_id),
+        )
+
+
 def get_part_build(conn: sqlite3.Connection, build_id: str) -> BuildManifest | None:
     row = conn.execute(
         "SELECT manifest_json FROM part_builds WHERE id = ?", (build_id,)

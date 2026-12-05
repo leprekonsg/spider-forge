@@ -287,11 +287,17 @@ class MeshCheckResult(BaseModel):
 
 
 class VisualCritiqueNote(BaseModel):
-    """Advisory-only visual render critique (never overrides deterministic gates)."""
+    """Advisory-only virtual judge & render critique (never overrides deterministic gates)."""
 
     advisory_only: bool = True
     model: str | None = None
+    verdict: Literal["PASS", "WARN", "FAIL"] | None = None
+    assembly_passed: bool | None = None
+    assembly_checks: list[FeatureCheckResult] = Field(default_factory=list)
+    rubric: dict[str, str] = Field(default_factory=dict)
     flags: list[str] = Field(default_factory=list)
+    cannot_verify_without_printer: list[str] = Field(default_factory=list)
+    render_plate_path: str | None = None
     summary: str = ""
 
 

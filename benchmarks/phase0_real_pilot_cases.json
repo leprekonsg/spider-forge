@@ -47,7 +47,7 @@
   {
     "schema_version": "0.1.0",
     "case_id": "real_cradle_charging_02",
-    "object_description": "Handheld charging cradle photographed top-down without a scale reference",
+    "object_description": "Handheld charging cradle requiring a depth adapter shim, photographed top-down without a scale reference",
     "expected_template": "cradle_shim",
     "ground_truth": {},
     "photo_pairs": [
