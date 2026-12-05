@@ -201,6 +201,23 @@ def _point_inside_stl_stdlib(
     return (hits % 2) == 1
 
 
+def _points_inside_stl(
+    stl_path: Path,
+    points: list[tuple[float, float, float]],
+    *,
+    force_stdlib: bool = False,
+) -> list[bool]:
+    if not force_stdlib:
+        try:
+            import trimesh
+
+            mesh = trimesh.load(str(stl_path), force="mesh")
+            return [bool(flag) for flag in mesh.contains(points)]
+        except ImportError:
+            pass
+    return [_point_inside_stl_stdlib(stl_path, pt) for pt in points]
+
+
 def _check_cutout_unobstructed_in_stl(
     stl_path: Path,
     spec: ShimGeometrySpec,
@@ -220,18 +237,31 @@ def _check_cutout_unobstructed_in_stl(
         (cx - half_span * 0.5, py, pz),
         (cx + half_span * 0.5, py, pz),
     ]
+    return not any(_points_inside_stl(stl_path, probes, force_stdlib=force_stdlib))
 
-    if not force_stdlib:
-        try:
-            import trimesh
 
-            mesh = trimesh.load(str(stl_path), force="mesh")
-            contained = mesh.contains(probes)
-            return not any(bool(flag) for flag in contained)
-        except ImportError:
-            pass
+def _check_lead_in_chamfer_in_stl(
+    stl_path: Path,
+    spec: ShimGeometrySpec,
+    *,
+    force_stdlib: bool = False,
+) -> bool:
+    """Verify the 45-degree front-top lead-in chamfer was actually removed from the solid.
 
-    return not any(_point_inside_stl_stdlib(stl_path, pt) for pt in probes)
+    Chamfer plane along edge (Y=H, Z=0) removes (H - y) + z < c:
+      - Outside probe at (W/2, H - 0.25*c, 0.25*c): (H - y) + z = 0.5*c < c -> MUST be outside
+      - Inside probe at  (W/2, H - 0.75*c, 0.75*c): (H - y) + z = 1.5*c > c -> MUST be inside
+    """
+    c = spec.lead_in_chamfer_mm
+    if c <= 0:
+        return True
+    cx = spec.width_mm / 2.0
+    outside_probe = (cx, spec.height_mm - 0.25 * c, 0.25 * c)
+    inside_probe = (cx, spec.height_mm - 0.75 * c, min(spec.mating_thickness_mm * 0.5, 0.75 * c))
+    outside_hit, inside_hit = _points_inside_stl(
+        stl_path, [outside_probe, inside_probe], force_stdlib=force_stdlib
+    )
+    return (not outside_hit) and inside_hit
 
 
 def evaluate_shim_artifact(
@@ -321,7 +351,21 @@ def evaluate_shim_artifact(
             )
         )
 
-    # 5. Bottom cable cutout clearance + side legs (when requested on full part).
+    # 5. Front-top lead-in chamfer verification (when enabled).
+    if spec.lead_in_chamfer_mm > 0:
+        chamfer_ok = _check_lead_in_chamfer_in_stl(
+            path, spec, force_stdlib=force_stdlib_mesh
+        )
+        feature_checks.append(
+            FeatureCheckResult(
+                name="lead_in_chamfer",
+                passed=chamfer_ok,
+                expected=f"45-deg front-top bevel ({spec.lead_in_chamfer_mm:.2f} mm) removed at Y={spec.height_mm:.2f}, Z=0",
+                actual="bevel_present=True" if chamfer_ok else "bevel_present=False (square edge)",
+            )
+        )
+
+    # 6. Bottom cable cutout clearance + side legs (when requested on full part).
     if spec.cable_cutout_width_mm is not None and spec.role == "full_part":
         side_leg = round((spec.width_mm - spec.cable_cutout_width_mm) / 2.0, 6)
         legs_ok = side_leg >= 2.0 * eff_min_wall

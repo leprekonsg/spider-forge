@@ -18,6 +18,12 @@ RouteOutcome = Literal[
 ArtifactRole = Literal["coupon", "full_part"]
 TrialVerdict = Literal["PASS", "FAIL", "NEEDS_ADJUSTMENT"]
 ClearanceBasis = Literal["total", "per_side"]
+FitReadiness = Literal[
+    "COUPON_REQUIRED",
+    "READY_FROM_COUPON",
+    "READY_WORST_CASE_CLEAR",
+    "BLOCKED",
+]
 
 
 class PrinterProfile(BaseModel):
@@ -158,7 +164,15 @@ class CradleShimClearancePlan(BaseModel):
     worst_case_guaranteed_clear: bool
     binding_risk: bool
     shim_width_mm: float
+    lateral_clearance_nom_mm: float
+    lateral_clearance_min_mm: float
+    lateral_clearance_max_mm: float
+    lateral_binding_risk: bool
     shim_height_mm: float
+    depth_margin_nom_mm: float
+    depth_margin_min_mm: float
+    depth_margin_max_mm: float
+    depth_bottoming_risk: bool
     cable_cutout_width_mm: float | None = None
     retainer_lip_height_mm: float = 0.0
     retainer_lip_depth_mm: float = 0.0
@@ -223,7 +237,7 @@ class ArtifactRecord(BaseModel):
 class BuildManifest(BaseModel):
     """Regenerable build manifest written alongside STL and STEP exports."""
 
-    schema_version: str = "0.1.0"
+    schema_version: str = "0.2.0"
     build_id: str
     template_name: str
     template_version: str
@@ -234,7 +248,25 @@ class BuildManifest(BaseModel):
     clearance_plan: CradleShimClearancePlan
     artifacts: list[ArtifactRecord]
     evidence_ids: list[str] = Field(default_factory=list)
+    source_coupon_trial_id: str | None = None
+    selected_coupon_variant: str | None = None
     all_gates_passed: bool
+    fit_readiness: FitReadiness
+    next_step: str
+
+
+def derive_trial_verdict(
+    *,
+    seats_fully: bool,
+    play_removed: bool,
+    removable_by_hand: bool,
+) -> TrialVerdict:
+    """Derive canonical physical-fit verdict from structured observations."""
+    if seats_fully and play_removed and removable_by_hand:
+        return "PASS"
+    if seats_fully:
+        return "NEEDS_ADJUSTMENT"
+    return "FAIL"
 
 
 class PrintTrialRecord(BaseModel):
@@ -253,4 +285,26 @@ class PrintTrialRecord(BaseModel):
     play_removed: bool
     removable_by_hand: bool
     verdict: TrialVerdict
+    verdict_override_reason: str = ""
     notes: str = ""
+
+    @model_validator(mode="after")
+    def _validate_verdict_consistency(self) -> PrintTrialRecord:
+        derived = derive_trial_verdict(
+            seats_fully=self.seats_fully,
+            play_removed=self.play_removed,
+            removable_by_hand=self.removable_by_hand,
+        )
+        if self.verdict != derived:
+            if not self.verdict_override_reason.strip():
+                raise ValueError(
+                    f"Contradictory trial verdict '{self.verdict}' for observations "
+                    f"(seats_fully={self.seats_fully}, play_removed={self.play_removed}, "
+                    f"removable_by_hand={self.removable_by_hand}); expected '{derived}'. "
+                    "Omit --verdict to derive automatically or supply a non-empty override reason."
+                )
+            if self.verdict == "PASS" and not self.seats_fully:
+                raise ValueError(
+                    "Cannot override verdict to PASS when seats_fully is False."
+                )
+        return self

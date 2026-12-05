@@ -168,6 +168,118 @@ def test_coupon_and_full_part_trials_recorded_separately(tmp_path: Path):
         conn.close()
 
 
+def test_trial_validation_rejects_nonexistent_variant_and_contradictory_verdict(tmp_path: Path):
+    conn = connect(tmp_path / "forge.db")
+    try:
+        inp = CradleShimInput(
+            usable_opening_mm=17.0,
+            opening_u_mm=0.2,
+            device_thickness_mm=11.4,
+            device_u_mm=0.2,
+            slot_width_mm=78.0,
+            insertion_depth_mm=28.0,
+        )
+        manifest = build_cradle_shim_bundle(
+            inp, PROFILE, POLICY, tmp_path / "coupons", coupons_only=True, force_stdlib_cad=True
+        )
+        save_part_build(conn, manifest)
+
+        # 1. Contradictory verdict (PASS when all observations False) rejected at schema level
+        with pytest.raises(ValueError, match="Contradictory trial verdict"):
+            PrintTrialRecord(
+                id="trl_bad_1",
+                part_build_id=manifest.build_id,
+                artifact_role="coupon",
+                variant_label="nominal",
+                printer_profile_id=PROFILE.id,
+                material="PLA",
+                print_orientation="flat_front",
+                slicer_profile="0.20mm_standard",
+                seats_fully=False,
+                play_removed=False,
+                removable_by_hand=False,
+                verdict="PASS",
+            )
+
+        # 2. Even with an override reason, PASS with seats_fully=False is forbidden
+        with pytest.raises(ValueError, match="Cannot override verdict to PASS"):
+            PrintTrialRecord(
+                id="trl_bad_2",
+                part_build_id=manifest.build_id,
+                artifact_role="coupon",
+                variant_label="nominal",
+                printer_profile_id=PROFILE.id,
+                material="PLA",
+                print_orientation="flat_front",
+                slicer_profile="0.20mm_standard",
+                seats_fully=False,
+                play_removed=False,
+                removable_by_hand=False,
+                verdict="PASS",
+                verdict_override_reason="forcing pass anyway",
+            )
+
+        # 3. Nonexistent coupon variant rejected against build manifest
+        bad_variant = PrintTrialRecord(
+            id="trl_bad_3",
+            part_build_id=manifest.build_id,
+            artifact_role="coupon",
+            variant_label="nonexistent",
+            printer_profile_id=PROFILE.id,
+            material="PLA",
+            print_orientation="flat_front",
+            slicer_profile="0.20mm_standard",
+            seats_fully=True,
+            play_removed=True,
+            removable_by_hand=True,
+            verdict="PASS",
+        )
+        with pytest.raises(ValueError, match="does not exist in build"):
+            record_print_trial(conn, bad_variant)
+
+        # 4. Recording a full_part trial against a coupons-only build is rejected
+        wrong_role = PrintTrialRecord(
+            id="trl_bad_4",
+            part_build_id=manifest.build_id,
+            artifact_role="full_part",
+            variant_label="full_shim",
+            printer_profile_id=PROFILE.id,
+            material="PLA",
+            print_orientation="flat_front",
+            slicer_profile="0.20mm_standard",
+            seats_fully=True,
+            play_removed=True,
+            removable_by_hand=True,
+            verdict="PASS",
+        )
+        with pytest.raises(ValueError, match="does not exist in build"):
+            record_print_trial(conn, wrong_role)
+
+        # 5. Valid override with explicit reason succeeds (e.g. downgrading to FAIL)
+        override_ok = PrintTrialRecord(
+            id="trl_override_1",
+            part_build_id=manifest.build_id,
+            artifact_role="coupon",
+            variant_label="nominal",
+            printer_profile_id=PROFILE.id,
+            material="PLA",
+            print_orientation="flat_front",
+            slicer_profile="0.20mm_standard",
+            seats_fully=True,
+            play_removed=True,
+            removable_by_hand=False,
+            verdict="FAIL",
+            verdict_override_reason="Lip cracked during removal",
+        )
+        record_print_trial(conn, override_ok)
+        saved = list_print_trials(conn, part_build_id=manifest.build_id)
+        assert len(saved) == 1
+        assert saved[0].verdict == "FAIL"
+        assert saved[0].verdict_override_reason == "Lip cracked during removal"
+    finally:
+        conn.close()
+
+
 def test_unsupported_requests_logged(tmp_path: Path):
     conn = connect(tmp_path / "forge.db")
     try:

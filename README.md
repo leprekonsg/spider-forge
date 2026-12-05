@@ -45,18 +45,22 @@ uv pip install -r requirements.txt --require-hashes
   --device-thickness-mm 11.4 --device-u-mm 0.3 \
   --slot-width-mm 78.0 --insertion-depth-mm 28.0
 
-# 3. Build coupon + full shim artifacts (STL, STEP, manifest.json) and run cad_gate
+# 3. Build fit-check coupons first (STL, STEP, manifest.json) and run cad_gate
 .venv/bin/python -m spider_forge build-shim \
   --opening-mm 17.0 --opening-u-mm 0.5 \
   --device-thickness-mm 11.4 --device-u-mm 0.3 \
   --slot-width-mm 78.0 --insertion-depth-mm 28.0 \
-  --out-dir exports/demo_shim
+  --coupons-only --out-dir exports/demo_coupons --db exports/forge.db
 
-# 4. Record coupon and full-part print trials separately in SQLite
-.venv/bin/python -m spider_forge record-trial --db exports/demo_shim/forge.db \
-  --build-id <build_id> --role coupon --variant nominal \
+# 4. Record the winning coupon trial in SQLite (role/variant & verdict validated)
+.venv/bin/python -m spider_forge record-trial --db exports/forge.db \
+  --build-id <coupon_build_id> --role coupon --variant looser_0p4mm \
   --orientation flat_front --slicer-seconds 420 \
   --seats-fully --play-removed --removable-by-hand
+
+# 5. Promote the winning coupon trial directly into the final full_shim
+.venv/bin/python -m spider_forge promote-coupon --db exports/forge.db \
+  --trial-id <trial_id> --out-dir exports/demo_final_shim
 ```
 
 ## Repository Layout

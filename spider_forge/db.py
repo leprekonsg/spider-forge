@@ -109,6 +109,7 @@ CREATE TABLE IF NOT EXISTS part_builds (
     template_version TEXT NOT NULL,
     params_hash TEXT NOT NULL,
     printer_profile_id TEXT NOT NULL,
+    source_coupon_trial_id TEXT,
     all_gates_passed INTEGER NOT NULL,
     manifest_json TEXT NOT NULL,
     evidence_ids_json TEXT NOT NULL,
@@ -128,6 +129,7 @@ CREATE TABLE IF NOT EXISTS print_trials (
     play_removed INTEGER NOT NULL,
     removable_by_hand INTEGER NOT NULL,
     verdict TEXT NOT NULL CHECK (verdict IN ('PASS', 'FAIL', 'NEEDS_ADJUSTMENT')),
+    verdict_override_reason TEXT NOT NULL DEFAULT '',
     notes TEXT NOT NULL DEFAULT '',
     recorded_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY (part_build_id) REFERENCES part_builds(id)
@@ -242,14 +244,15 @@ def save_part_build(conn: sqlite3.Connection, manifest: BuildManifest) -> str:
     with conn:
         conn.execute(
             "INSERT OR REPLACE INTO part_builds (id, template_name, template_version, "
-            "params_hash, printer_profile_id, all_gates_passed, manifest_json, evidence_ids_json) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "params_hash, printer_profile_id, source_coupon_trial_id, all_gates_passed, "
+            "manifest_json, evidence_ids_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 manifest.build_id,
                 manifest.template_name,
                 manifest.template_version,
                 manifest.params_hash,
                 manifest.printer_profile.id,
+                manifest.source_coupon_trial_id,
                 1 if manifest.all_gates_passed else 0,
                 manifest.model_dump_json(),
                 _dumps(manifest.evidence_ids),
@@ -258,18 +261,53 @@ def save_part_build(conn: sqlite3.Connection, manifest: BuildManifest) -> str:
     return manifest.build_id
 
 
+def get_part_build(conn: sqlite3.Connection, build_id: str) -> BuildManifest | None:
+    row = conn.execute(
+        "SELECT manifest_json FROM part_builds WHERE id = ?", (build_id,)
+    ).fetchone()
+    if row is None:
+        return None
+    return BuildManifest.model_validate_json(row["manifest_json"])
+
+
+def _validate_trial_against_manifest(
+    manifest: BuildManifest,
+    trial: PrintTrialRecord,
+) -> str:
+    """Verify trial role and variant exist in the build manifest; return canonical variant label."""
+    valid_labels: list[str] = []
+    for art in manifest.artifacts:
+        if art.role != trial.artifact_role:
+            continue
+        valid_labels.append(art.label)
+        short = art.label.removeprefix("coupon_") if art.role == "coupon" else art.label
+        if trial.variant_label in (art.label, short):
+            return short if art.role == "coupon" else art.label
+    raise ValueError(
+        f"Variant '{trial.variant_label}' with role '{trial.artifact_role}' does not exist in "
+        f"build '{manifest.build_id}'. Valid {trial.artifact_role} artifacts: "
+        f"{valid_labels or ['(none built)']}"
+    )
+
+
 def record_print_trial(conn: sqlite3.Connection, trial: PrintTrialRecord) -> str:
+    manifest = get_part_build(conn, trial.part_build_id)
+    if manifest is None:
+        raise ValueError(f"Part build '{trial.part_build_id}' not found in database.")
+    canonical_variant = _validate_trial_against_manifest(manifest, trial)
+
     with conn:
         conn.execute(
             "INSERT INTO print_trials (id, part_build_id, artifact_role, variant_label, "
             "printer_profile_id, material, print_orientation, slicer_profile, "
             "slicer_estimate_seconds, seats_fully, play_removed, removable_by_hand, "
-            "verdict, notes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "verdict, verdict_override_reason, notes) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 trial.id,
                 trial.part_build_id,
                 trial.artifact_role,
-                trial.variant_label,
+                canonical_variant,
                 trial.printer_profile_id,
                 trial.material,
                 trial.print_orientation,
@@ -279,10 +317,36 @@ def record_print_trial(conn: sqlite3.Connection, trial: PrintTrialRecord) -> str
                 1 if trial.play_removed else 0,
                 1 if trial.removable_by_hand else 0,
                 trial.verdict,
+                trial.verdict_override_reason,
                 trial.notes,
             ),
         )
     return trial.id
+
+
+def _row_to_trial(r: sqlite3.Row) -> PrintTrialRecord:
+    return PrintTrialRecord(
+        id=r["id"],
+        part_build_id=r["part_build_id"],
+        artifact_role=r["artifact_role"],
+        variant_label=r["variant_label"],
+        printer_profile_id=r["printer_profile_id"],
+        material=r["material"],
+        print_orientation=r["print_orientation"],
+        slicer_profile=r["slicer_profile"],
+        slicer_estimate_seconds=r["slicer_estimate_seconds"],
+        seats_fully=bool(r["seats_fully"]),
+        play_removed=bool(r["play_removed"]),
+        removable_by_hand=bool(r["removable_by_hand"]),
+        verdict=r["verdict"],
+        verdict_override_reason=r["verdict_override_reason"],
+        notes=r["notes"],
+    )
+
+
+def get_print_trial(conn: sqlite3.Connection, trial_id: str) -> PrintTrialRecord | None:
+    row = conn.execute("SELECT * FROM print_trials WHERE id = ?", (trial_id,)).fetchone()
+    return _row_to_trial(row) if row is not None else None
 
 
 def list_print_trials(
@@ -304,25 +368,7 @@ def list_print_trials(
         f"SELECT * FROM print_trials {where} ORDER BY recorded_at ASC, rowid ASC",
         params,
     ).fetchall()
-    return [
-        PrintTrialRecord(
-            id=r["id"],
-            part_build_id=r["part_build_id"],
-            artifact_role=r["artifact_role"],
-            variant_label=r["variant_label"],
-            printer_profile_id=r["printer_profile_id"],
-            material=r["material"],
-            print_orientation=r["print_orientation"],
-            slicer_profile=r["slicer_profile"],
-            slicer_estimate_seconds=r["slicer_estimate_seconds"],
-            seats_fully=bool(r["seats_fully"]),
-            play_removed=bool(r["play_removed"]),
-            removable_by_hand=bool(r["removable_by_hand"]),
-            verdict=r["verdict"],
-            notes=r["notes"],
-        )
-        for r in rows
-    ]
+    return [_row_to_trial(r) for r in rows]
 
 
 def log_unsupported_request(

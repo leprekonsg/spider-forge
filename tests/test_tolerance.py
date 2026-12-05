@@ -112,17 +112,54 @@ def test_unfeasible_dimensions_blocked(
     assert any(expected_fragment in r.lower() for r in plan.blocking_reasons)
 
 
-def test_coupon_claim_reproduces_full_insertion_length_and_orientation():
+def test_coupon_claim_reproduces_adjusted_insertion_length_and_orientation():
     inp = CradleShimInput(
         usable_opening_mm=17.0,
         device_thickness_mm=11.4,
         slot_width_mm=78.0,
         insertion_depth_mm=32.5,
+        insertion_depth_u_mm=0.5,
     )
     plan = plan_cradle_shim(inp, PROFILE, POLICY)
     claim = plan.coupon_claim
-    assert claim.insertion_length_mm == 32.5
+    # 32.5 - 0.5 (u_H) - 0.2 (u_print) - 0.2 (depth_bottom_clearance) = 31.6 mm
+    assert plan.shim_height_mm == 31.6
+    assert claim.insertion_length_mm == plan.shim_height_mm
     assert claim.print_orientation == "flat_front"
     assert claim.slicer_estimate_required is True
+    assert "top_lead_in_chamfer" in claim.reproduced_features
     assert "full_insertion_depth_contact_surface" in claim.reproduced_features
     assert "full_slot_width_lateral_fit" in claim.non_reproduced_features
+
+
+def test_lateral_width_and_insertion_depth_uncertainty_prevent_interference():
+    # Previously 78.0 ± 0.5 produced 77.4 mm shim -> 77.5 - 77.6 = -0.1 mm interference!
+    inp = CradleShimInput(
+        usable_opening_mm=17.0,
+        opening_u_mm=0.5,
+        device_thickness_mm=11.4,
+        device_u_mm=0.3,
+        slot_width_mm=78.0,
+        slot_width_u_mm=0.5,
+        insertion_depth_mm=28.0,
+        insertion_depth_u_mm=0.5,
+    )
+    plan = plan_cradle_shim(inp, PROFILE, POLICY)
+    assert plan.feasible is True
+    # Adjusted shim width: 78.0 - 0.5 - 0.2 - 0.2 = 77.1 mm -> L_min = 77.5 - 77.3 = +0.20 mm
+    assert plan.shim_width_mm == 77.1
+    assert plan.lateral_clearance_min_mm == 0.2
+    assert plan.lateral_binding_risk is False
+    # Adjusted shim height: 28.0 - 0.5 - 0.2 - 0.2 = 27.1 mm -> M_min = 27.5 - 27.3 = +0.20 mm
+    assert plan.shim_height_mm == 27.1
+    assert plan.depth_margin_min_mm == 0.2
+    assert plan.depth_bottoming_risk is False
+    assert any("shim width reduced" in w.lower() for w in plan.warnings)
+
+    # Large lateral/depth uncertainty warns user to re-measure with calipers
+    sloppy_inp = inp.model_copy(update={"slot_width_u_mm": 1.5, "insertion_depth_u_mm": 2.0})
+    sloppy_plan = plan_cradle_shim(sloppy_inp, PROFILE, POLICY)
+    assert sloppy_plan.lateral_clearance_min_mm == 0.2
+    assert sloppy_plan.lateral_clearance_max_mm > 2.5
+    assert any("re-measure slot_width_mm" in w.lower() for w in sloppy_plan.warnings)
+    assert any("re-measure insertion_depth_mm" in w.lower() for w in sloppy_plan.warnings)

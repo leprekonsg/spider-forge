@@ -42,7 +42,7 @@ def test_build_bundle_passes_all_gates_and_writes_manifest(tmp_path: Path):
     assert manifest_file.exists()
     loaded = json.loads(manifest_file.read_text(encoding="utf-8"))
     assert loaded["template_name"] == "cradle_shim"
-    assert loaded["template_version"] == "1.0.0"
+    assert loaded["template_version"] == "1.1.0"
     assert loaded["evidence_ids"] == ["ev_open_1", "ev_thick_1"]
 
     for art in manifest.artifacts:
@@ -54,6 +54,66 @@ def test_build_bundle_passes_all_gates_and_writes_manifest(tmp_path: Path):
         assert art.gate_report.mesh_check.is_watertight is True
         assert art.gate_report.mesh_check.is_volume is True
         assert art.gate_report.mesh_check.bbox_within_tolerance is True
+        chamfer_checks = [c for c in art.gate_report.feature_checks if c.name == "lead_in_chamfer"]
+        assert len(chamfer_checks) == 1 and chamfer_checks[0].passed is True
+
+
+def test_stdlib_stl_fallback_also_builds_and_passes_chamfer_and_cutout(tmp_path: Path):
+    inp = CradleShimInput(
+        usable_opening_mm=17.0,
+        opening_u_mm=0.2,
+        device_thickness_mm=11.4,
+        device_u_mm=0.2,
+        slot_width_mm=78.0,
+        insertion_depth_mm=28.0,
+        charging_required=True,
+        bottom_cable_cutout_width_mm=16.0,
+    )
+    manifest = build_cradle_shim_bundle(
+        inp, PROFILE, POLICY, tmp_path / "stdlib_out", force_stdlib_cad=True
+    )
+    assert manifest.all_gates_passed is True
+    for art in manifest.artifacts:
+        assert art.cad_backend == "stdlib_manifold_stl"
+        assert art.gate_report.passed is True
+        chamfer_checks = [c for c in art.gate_report.feature_checks if c.name == "lead_in_chamfer"]
+        assert len(chamfer_checks) == 1 and chamfer_checks[0].passed is True
+
+
+def test_gate_catches_missing_lead_in_chamfer_on_square_edge_stl(tmp_path: Path):
+    square_spec = ShimGeometrySpec(
+        label="coupon_nominal",
+        role="coupon",
+        width_mm=18.0,
+        height_mm=27.1,
+        mating_thickness_mm=5.2,
+        retainer_lip_height_mm=2.0,
+        retainer_lip_depth_mm=2.0,
+        lead_in_chamfer_mm=0.0,
+    )
+    stl_path = tmp_path / "square_edge.stl"
+    _export_with_stdlib_stl(square_spec, stl_path)
+
+    chamfer_spec = ShimGeometrySpec(
+        label="coupon_nominal",
+        role="coupon",
+        width_mm=18.0,
+        height_mm=27.1,
+        mating_thickness_mm=5.2,
+        retainer_lip_height_mm=2.0,
+        retainer_lip_depth_mm=2.0,
+        lead_in_chamfer_mm=0.6,
+    )
+    report = evaluate_shim_artifact(
+        spec=chamfer_spec,
+        stl_path=stl_path,
+        profile=PROFILE,
+        policy=POLICY,
+    )
+    assert report.mesh_check.is_watertight is True
+    assert report.mesh_check.bbox_within_tolerance is True
+    assert report.passed is False
+    assert any("feature:lead_in_chamfer" in r for r in report.failure_reasons)
 
 
 def test_gate_catches_watertight_part_with_blocked_cable_cutout(tmp_path: Path):
@@ -136,9 +196,10 @@ def test_gate_catches_non_watertight_stl(tmp_path: Path):
     assert "mesh:not_watertight" in report.failure_reasons
 
 
-def test_cli_end_to_end_build_and_record_trial(tmp_path: Path, capsys):
-    out_dir = tmp_path / "cli_shim"
-    db_path = out_dir / "forge.db"
+def test_cli_end_to_end_coupon_trial_promotes_exact_thickness_to_full_shim(tmp_path: Path, capsys):
+    coupon_dir = tmp_path / "cli_coupons"
+    final_dir = tmp_path / "cli_final"
+    db_path = tmp_path / "forge.db"
 
     rc_route = cli_main(
         ["route", "--part-type", "cradle_shim", "--opening-mm", "17.0"]
@@ -147,29 +208,51 @@ def test_cli_end_to_end_build_and_record_trial(tmp_path: Path, capsys):
     route_out = json.loads(capsys.readouterr().out)
     assert route_out["outcome"] == "MISSING_EVIDENCE"
 
+    # Build coupons with wide ruler uncertainty -> CAD gates pass, fit_readiness=COUPON_REQUIRED
     rc_build = cli_main(
         [
             "build-shim",
-            "--opening-mm", "17.0",
-            "--device-thickness-mm", "11.4",
-            "--slot-width-mm", "78.0",
-            "--insertion-depth-mm", "28.0",
-            "--out-dir", str(out_dir),
+            "--opening-mm", "17.0", "--opening-u-mm", "0.5",
+            "--device-thickness-mm", "11.4", "--device-u-mm", "0.3",
+            "--slot-width-mm", "78.0", "--slot-width-u-mm", "0.5",
+            "--insertion-depth-mm", "28.0", "--insertion-depth-u-mm", "0.5",
+            "--coupons-only",
+            "--out-dir", str(coupon_dir),
             "--db", str(db_path),
         ]
     )
     assert rc_build == 0
-    manifest_out = json.loads(capsys.readouterr().out)
+    captured = capsys.readouterr()
+    manifest_out = json.loads(captured.out)
     build_id = manifest_out["build_id"]
     assert manifest_out["all_gates_passed"] is True
+    assert manifest_out["fit_readiness"] == "COUPON_REQUIRED"
+    assert len(manifest_out["artifacts"]) == 3  # coupons only
+    assert "COUPON_REQUIRED" in captured.err
+    assert "-0.60 mm" in captured.err
 
+    # Contradictory trial fails cleanly via CLI
+    rc_bad_trial = cli_main(
+        [
+            "record-trial",
+            "--db", str(db_path),
+            "--build-id", build_id,
+            "--role", "coupon",
+            "--variant", "nonexistent",
+            "--verdict", "PASS",
+        ]
+    )
+    assert rc_bad_trial == 1
+    capsys.readouterr()
+
+    # Record PASS on the 4.8 mm coupon (`looser_0p4mm`)
     rc_trial = cli_main(
         [
             "record-trial",
             "--db", str(db_path),
             "--build-id", build_id,
             "--role", "coupon",
-            "--variant", "nominal",
+            "--variant", "looser_0p4mm",
             "--slicer-seconds", "410",
             "--seats-fully",
             "--play-removed",
@@ -178,5 +261,58 @@ def test_cli_end_to_end_build_and_record_trial(tmp_path: Path, capsys):
     )
     assert rc_trial == 0
     trial_out = json.loads(capsys.readouterr().out)
+    trial_id = trial_out["id"]
     assert trial_out["verdict"] == "PASS"
     assert trial_out["artifact_role"] == "coupon"
+
+    # Promote the winning 4.8 mm coupon directly to the final full_shim
+    rc_promote = cli_main(
+        [
+            "promote-coupon",
+            "--db", str(db_path),
+            "--trial-id", trial_id,
+            "--out-dir", str(final_dir),
+        ]
+    )
+    assert rc_promote == 0
+    promoted_out = json.loads(capsys.readouterr().out)
+    assert promoted_out["all_gates_passed"] is True
+    assert promoted_out["fit_readiness"] == "READY_FROM_COUPON"
+    assert promoted_out["source_coupon_trial_id"] == trial_id
+    assert promoted_out["selected_coupon_variant"] == "looser_0p4mm"
+    assert len(promoted_out["artifacts"]) == 1
+    assert promoted_out["artifacts"][0]["role"] == "full_part"
+    assert promoted_out["artifacts"][0]["shim_thickness_mm"] == 4.8
+    assert Path(promoted_out["artifacts"][0]["stl_path"]).exists()
+    assert (final_dir / "manifest.json").exists()
+
+    # Record final full_part trial against the promoted build
+    rc_full_trial = cli_main(
+        [
+            "record-trial",
+            "--db", str(db_path),
+            "--build-id", promoted_out["build_id"],
+            "--role", "full_part",
+            "--variant", "full_shim",
+            "--slicer-seconds", "1380",
+            "--seats-fully",
+            "--play-removed",
+            "--removable-by-hand",
+        ]
+    )
+    assert rc_full_trial == 0
+    full_trial_out = json.loads(capsys.readouterr().out)
+    assert full_trial_out["verdict"] == "PASS"
+    assert full_trial_out["artifact_role"] == "full_part"
+
+    # Promoting a full_part trial (not a coupon) must be rejected
+    rc_bad_promote = cli_main(
+        [
+            "promote-coupon",
+            "--db", str(db_path),
+            "--trial-id", full_trial_out["id"],
+            "--out-dir", str(tmp_path / "should_not_build"),
+        ]
+    )
+    assert rc_bad_promote == 1
+    assert "only a 'coupon' trial" in capsys.readouterr().err

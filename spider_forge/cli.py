@@ -8,6 +8,8 @@ import sys
 import uuid
 from pathlib import Path
 
+from pydantic import ValidationError
+
 from spider_forge.config import default_printer_profile, load_contract
 from spider_forge.db import (
     connect,
@@ -17,9 +19,30 @@ from spider_forge.db import (
     save_part_build,
 )
 from spider_forge.router import route_request
-from spider_forge.schemas import CradleShimInput, PartRequest, PrintTrialRecord
-from spider_forge.templates.cradle_shim import build_cradle_shim_bundle
+from spider_forge.schemas import (
+    BuildManifest,
+    CradleShimInput,
+    PartRequest,
+    PrintTrialRecord,
+    derive_trial_verdict,
+)
+from spider_forge.templates.cradle_shim import (
+    build_cradle_shim_bundle,
+    build_full_shim_from_trial,
+)
 from spider_forge.tolerance import plan_cradle_shim
+
+
+def _print_manifest_summary(manifest: BuildManifest) -> None:
+    """Print concise status banner to stderr so stdout remains clean machine JSON."""
+    p = manifest.clearance_plan
+    print(
+        f"[spider-forge] build={manifest.build_id} | cad_gates_passed={manifest.all_gates_passed} "
+        f"| fit_readiness={manifest.fit_readiness} | depth_C_min={p.remaining_clearance_min_mm:.2f} mm "
+        f"| lateral_L_min={p.lateral_clearance_min_mm:.2f} mm | depth_margin_min={p.depth_margin_min_mm:.2f} mm",
+        file=sys.stderr,
+    )
+    print(f"[spider-forge] next: {manifest.next_step}", file=sys.stderr)
 
 
 def _cmd_route(args: argparse.Namespace) -> int:
@@ -89,7 +112,17 @@ def _cmd_build_shim(args: argparse.Namespace) -> int:
     policy = load_contract()
     profile = default_printer_profile(policy)
     inputs = _shim_input_from_args(args)
-    manifest = build_cradle_shim_bundle(inputs, profile, policy, args.out_dir)
+    try:
+        manifest = build_cradle_shim_bundle(
+            inputs,
+            profile,
+            policy,
+            args.out_dir,
+            coupons_only=args.coupons_only,
+        )
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
 
     db_path = Path(args.db) if args.db else (Path(args.out_dir) / "forge.db")
     conn = connect(db_path)
@@ -98,6 +131,28 @@ def _cmd_build_shim(args: argparse.Namespace) -> int:
     finally:
         conn.close()
 
+    _print_manifest_summary(manifest)
+    print(manifest.model_dump_json(indent=2))
+    return 0 if manifest.all_gates_passed else 1
+
+
+def _cmd_promote_coupon(args: argparse.Namespace) -> int:
+    policy = load_contract()
+    conn = connect(args.db)
+    try:
+        manifest = build_full_shim_from_trial(
+            conn,
+            trial_id=args.trial_id,
+            out_dir=args.out_dir,
+            policy=policy,
+        )
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        conn.close()
+
+    _print_manifest_summary(manifest)
     print(manifest.model_dump_json(indent=2))
     return 0 if manifest.all_gates_passed else 1
 
@@ -105,36 +160,39 @@ def _cmd_build_shim(args: argparse.Namespace) -> int:
 def _cmd_record_trial(args: argparse.Namespace) -> int:
     policy = load_contract()
     profile = default_printer_profile(policy)
-    verdict = args.verdict
-    if verdict is None:
-        if args.seats_fully and args.play_removed and args.removable_by_hand:
-            verdict = "PASS"
-        elif args.seats_fully:
-            verdict = "NEEDS_ADJUSTMENT"
-        else:
-            verdict = "FAIL"
-
-    trial = PrintTrialRecord(
-        id=f"trl_{uuid.uuid4().hex[:12]}",
-        part_build_id=args.build_id,
-        artifact_role=args.role,
-        variant_label=args.variant,
-        printer_profile_id=args.printer_profile_id or profile.id,
-        material=args.material or profile.material,
-        print_orientation=args.orientation,
-        slicer_profile=args.slicer_profile or profile.slicer_profile,
-        slicer_estimate_seconds=args.slicer_seconds,
+    verdict = args.verdict or derive_trial_verdict(
         seats_fully=args.seats_fully,
         play_removed=args.play_removed,
         removable_by_hand=args.removable_by_hand,
-        verdict=verdict,
-        notes=args.notes,
     )
-    conn = connect(args.db)
+
     try:
-        record_print_trial(conn, trial)
-    finally:
-        conn.close()
+        trial = PrintTrialRecord(
+            id=f"trl_{uuid.uuid4().hex[:12]}",
+            part_build_id=args.build_id,
+            artifact_role=args.role,
+            variant_label=args.variant,
+            printer_profile_id=args.printer_profile_id or profile.id,
+            material=args.material or profile.material,
+            print_orientation=args.orientation,
+            slicer_profile=args.slicer_profile or profile.slicer_profile,
+            slicer_estimate_seconds=args.slicer_seconds,
+            seats_fully=args.seats_fully,
+            play_removed=args.play_removed,
+            removable_by_hand=args.removable_by_hand,
+            verdict=verdict,
+            verdict_override_reason=args.override_reason,
+            notes=args.notes,
+        )
+        conn = connect(args.db)
+        try:
+            record_print_trial(conn, trial)
+        finally:
+            conn.close()
+    except (ValidationError, ValueError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
     print(trial.model_dump_json(indent=2))
     return 0
 
@@ -182,11 +240,25 @@ def build_parser() -> argparse.ArgumentParser:
     _add_shim_measurement_flags(p_plan, required=True)
     p_plan.set_defaults(func=_cmd_plan_shim)
 
-    p_build = sub.add_parser("build-shim", help="Build full shim + coupons (.stl/.step/manifest.json) and gate")
+    p_build = sub.add_parser("build-shim", help="Build coupons (and optionally full shim) and gate")
     _add_shim_measurement_flags(p_build, required=True)
     p_build.add_argument("--out-dir", required=True)
     p_build.add_argument("--db", default=None, help="SQLite DB path (defaults to <out-dir>/forge.db)")
+    p_build.add_argument(
+        "--coupons-only",
+        action="store_true",
+        help="Export only the fit-check coupons first; promote the winner with `promote-coupon`.",
+    )
     p_build.set_defaults(func=_cmd_build_shim)
+
+    p_promote = sub.add_parser(
+        "promote-coupon",
+        help="Generate the final full_shim directly from a recorded PASS coupon trial",
+    )
+    p_promote.add_argument("--db", required=True)
+    p_promote.add_argument("--trial-id", required=True)
+    p_promote.add_argument("--out-dir", required=True)
+    p_promote.set_defaults(func=_cmd_promote_coupon)
 
     p_trial = sub.add_parser("record-trial", help="Log a coupon or full-part physical print trial")
     p_trial.add_argument("--db", required=True)
@@ -202,6 +274,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_trial.add_argument("--play-removed", action="store_true")
     p_trial.add_argument("--removable-by-hand", action="store_true")
     p_trial.add_argument("--verdict", choices=("PASS", "FAIL", "NEEDS_ADJUSTMENT"), default=None)
+    p_trial.add_argument(
+        "--override-reason",
+        default="",
+        help="Required when --verdict overrides the observation-derived verdict.",
+    )
     p_trial.add_argument("--notes", default="")
     p_trial.set_defaults(func=_cmd_record_trial)
 

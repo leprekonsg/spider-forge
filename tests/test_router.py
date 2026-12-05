@@ -122,5 +122,5 @@ def test_complete_cradle_shim_matches_template():
     decision = route_request(req, POLICY)
     assert decision.outcome == "TEMPLATE_MATCH"
     assert decision.template_name == "cradle_shim"
-    assert decision.template_version == "1.0.0"
+    assert decision.template_version == "1.1.0"
     assert decision.missing_keys == []

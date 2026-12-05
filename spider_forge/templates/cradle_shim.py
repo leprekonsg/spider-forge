@@ -1,9 +1,10 @@
 """Golden Weekend-1 template: Cradle Spacer / Adapter Shim (`cradle_shim`).
 
-Orientation (`flat_front`, zero overhangs, zero supports):
+Orientation (`flat_front`, zero overhangs except optional small 0.6 mm lead-in chamfer):
   - X in [0, width_mm]: slot width axis
   - Y in [0, height_mm]: vertical insertion axis (Y=0 bottom ledge, Y=height top rim)
   - Z in [0, mating_thickness_mm]: shim thickness axis (Z=0 smooth phone-contact face on build plate)
+  - Optional 45-degree top lead-in chamfer along edge (Y=height, Z=0) for smooth device insertion
   - Optional top retainer lip: Y in [height - lip_h, height], Z in [S, S + lip_d]
   - Optional bottom cable cutout (full part only): centered X notch at Y in [0, cutout_h]
 
@@ -17,25 +18,29 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import sqlite3
 import struct
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
 from spider_forge.cad_gate import evaluate_shim_artifact
+from spider_forge.db import get_part_build, get_print_trial, save_part_build
 from spider_forge.schemas import (
     ArtifactRecord,
     BuildManifest,
     CradleShimClearancePlan,
     CradleShimInput,
+    FitReadiness,
     PrinterProfile,
 )
 from spider_forge.templates.base import ShimGeometrySpec
 from spider_forge.tolerance import plan_cradle_shim
 
 TEMPLATE_NAME = "cradle_shim"
-TEMPLATE_VERSION = "1.0.0"
+TEMPLATE_VERSION = "1.1.0"
 
+Vec2 = tuple[float, float]
 Vec3 = tuple[float, float, float]
 Tri = tuple[Vec3, Vec3, Vec3]
 
@@ -88,90 +93,179 @@ def _write_binary_stl(path: Path, triangles: list[Tri], header_text: str) -> Non
     path.write_bytes(bytes(buf))
 
 
-def _voxel_grid_manifold_triangles(spec: ShimGeometrySpec) -> list[Tri]:
-    """Generate an exact, watertight, outward-wound triangle mesh for the shim.
+def _cross2(o: Vec2, a: Vec2, b: Vec2) -> float:
+    return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
 
-    Decomposes the orthogonal prism geometry into a conformant non-overlapping
-    grid of cells along (X, Y, Z) and emits only exterior boundary faces so
-    every shared edge has exactly two oppositely oriented half-edges.
-    """
+
+def _point_in_tri2(p: Vec2, a: Vec2, b: Vec2, c: Vec2) -> bool:
+    eps = 1e-9
+    return (
+        _cross2(a, b, p) >= -eps
+        and _cross2(b, c, p) >= -eps
+        and _cross2(c, a, p) >= -eps
+    )
+
+
+def _triangulate_ccw_polygon(poly: list[Vec2]) -> list[tuple[Vec2, Vec2, Vec2]]:
+    """Ear-clipping triangulation for a simple CCW 2D polygon."""
+    pts = list(poly)
+    tris: list[tuple[Vec2, Vec2, Vec2]] = []
+    guard = 0
+    while len(pts) > 3 and guard < 1000:
+        guard += 1
+        n = len(pts)
+        clipped = False
+        for i in range(n):
+            a = pts[(i - 1) % n]
+            b = pts[i]
+            c = pts[(i + 1) % n]
+            if _cross2(a, b, c) <= 1e-9:
+                continue
+            if any(
+                _point_in_tri2(pts[j], a, b, c)
+                for j in range(n)
+                if j not in ((i - 1) % n, i, (i + 1) % n)
+            ):
+                continue
+            tris.append((a, b, c))
+            del pts[i]
+            clipped = True
+            break
+        if not clipped:
+            raise ValueError("Failed to triangulate shim 2D profile polygon")
+    if len(pts) == 3:
+        tris.append((pts[0], pts[1], pts[2]))
+    return tris
+
+
+def _profile_yz_ccw(
+    *,
+    y_start: float,
+    height_mm: float,
+    mating_thickness_mm: float,
+    retainer_lip_height_mm: float,
+    retainer_lip_depth_mm: float,
+    lead_in_chamfer_mm: float,
+) -> list[Vec2]:
+    """Build CCW 2D cross-section polygon in (Y, Z) for the shim extrusion."""
+    pts: list[Vec2] = [(y_start, 0.0)]
+    if lead_in_chamfer_mm > 0:
+        pts.append((round(height_mm - lead_in_chamfer_mm, 6), 0.0))
+        pts.append((height_mm, lead_in_chamfer_mm))
+    else:
+        pts.append((height_mm, 0.0))
+
+    if retainer_lip_height_mm > 0 and retainer_lip_depth_mm > 0:
+        z_top = round(mating_thickness_mm + retainer_lip_depth_mm, 6)
+        y_lip = round(height_mm - retainer_lip_height_mm, 6)
+        pts.append((height_mm, z_top))
+        pts.append((y_lip, z_top))
+        pts.append((y_lip, mating_thickness_mm))
+    else:
+        pts.append((height_mm, mating_thickness_mm))
+
+    pts.append((y_start, mating_thickness_mm))
+    return pts
+
+
+def _extrude_yz_segment(
+    poly: list[Vec2],
+    x0: float,
+    x1: float,
+    *,
+    cap_minus_x: bool,
+    cap_plus_x: bool,
+    skip_edges: set[tuple[Vec2, Vec2]] | None = None,
+) -> list[Tri]:
+    """Extrude a CCW (Y, Z) polygon from x0 to x1 with outward-facing normals."""
+    tris: list[Tri] = []
+    skip = skip_edges or set()
+
+    if cap_minus_x or cap_plus_x:
+        cap_tris = _triangulate_ccw_polygon(poly)
+        for a, b, c in cap_tris:
+            if cap_plus_x:
+                tris.append(((x1, a[0], a[1]), (x1, b[0], b[1]), (x1, c[0], c[1])))
+            if cap_minus_x:
+                tris.append(((x0, a[0], a[1]), (x0, c[0], c[1]), (x0, b[0], b[1])))
+
+    n = len(poly)
+    for i in range(n):
+        p0 = poly[i]
+        p1 = poly[(i + 1) % n]
+        if (p0, p1) in skip:
+            continue
+        tris.append(((x0, p0[0], p0[1]), (x0, p1[0], p1[1]), (x1, p1[0], p1[1])))
+        tris.append(((x0, p0[0], p0[1]), (x1, p1[0], p1[1]), (x1, p0[0], p0[1])))
+    return tris
+
+
+def _shim_manifold_triangles(spec: ShimGeometrySpec) -> list[Tri]:
+    """Generate an exact, watertight, outward-wound triangle mesh matching build123d."""
     w = spec.width_mm
     h = spec.height_mm
     s = spec.mating_thickness_mm
     lip_h = spec.retainer_lip_height_mm
     lip_d = spec.retainer_lip_depth_mm
+    chf = spec.lead_in_chamfer_mm
     cw = spec.cable_cutout_width_mm or 0.0
     ch = spec.cable_cutout_height_mm if cw > 0 else 0.0
 
-    xs = [0.0, w]
-    if cw > 0:
-        x_lo = round((w - cw) / 2.0, 6)
-        x_hi = round((w + cw) / 2.0, 6)
-        xs = sorted({0.0, x_lo, x_hi, w})
+    if cw <= 0 or ch <= 0:
+        poly = _profile_yz_ccw(
+            y_start=0.0,
+            height_mm=h,
+            mating_thickness_mm=s,
+            retainer_lip_height_mm=lip_h,
+            retainer_lip_depth_mm=lip_d,
+            lead_in_chamfer_mm=chf,
+        )
+        return _extrude_yz_segment(poly, 0.0, w, cap_minus_x=True, cap_plus_x=True)
 
-    ys_set = {0.0, h}
-    if ch > 0:
-        ys_set.add(round(ch, 6))
-    if lip_h > 0 and lip_d > 0:
-        ys_set.add(round(h - lip_h, 6))
-    ys = sorted(ys_set)
-
-    zs_set = {0.0, s}
-    if lip_h > 0 and lip_d > 0:
-        zs_set.add(round(s + lip_d, 6))
-    zs = sorted(zs_set)
-
-    nx, ny, nz = len(xs) - 1, len(ys) - 1, len(zs) - 1
-
-    def occupied(ix: int, iy: int, iz: int) -> bool:
-        if ix < 0 or ix >= nx or iy < 0 or iy >= ny or iz < 0 or iz >= nz:
-            return False
-        xm = 0.5 * (xs[ix] + xs[ix + 1])
-        ym = 0.5 * (ys[iy] + ys[iy + 1])
-        zm = 0.5 * (zs[iz] + zs[iz + 1])
-
-        if zm < s:
-            if cw > 0 and ym < ch:
-                x_lo = (w - cw) / 2.0
-                x_hi = (w + cw) / 2.0
-                if x_lo < xm < x_hi:
-                    return False
-            return True
-        # Above z = s: only occupied in the top retainer lip region.
-        return lip_h > 0 and lip_d > 0 and ym > (h - lip_h)
-
+    # Conformant split at Y = ch across X = [0, x_lo, x_hi, w]: zero T-junctions.
+    x_lo = round((w - cw) / 2.0, 6)
+    x_hi = round((w + cw) / 2.0, 6)
     tris: list[Tri] = []
 
-    def add_quad(p0: Vec3, p1: Vec3, p2: Vec3, p3: Vec3) -> None:
-        tris.append((p0, p1, p2))
-        tris.append((p0, p2, p3))
+    upper_poly = _profile_yz_ccw(
+        y_start=ch,
+        height_mm=h,
+        mating_thickness_mm=s,
+        retainer_lip_height_mm=lip_h,
+        retainer_lip_depth_mm=lip_d,
+        lead_in_chamfer_mm=chf,
+    )
+    upper_bottom_edge = ((ch, s), (ch, 0.0))
+    # Left, middle (cable roof), right upper segments
+    tris.extend(
+        _extrude_yz_segment(
+            upper_poly, 0.0, x_lo, cap_minus_x=True, cap_plus_x=False, skip_edges={upper_bottom_edge}
+        )
+    )
+    tris.extend(
+        _extrude_yz_segment(
+            upper_poly, x_lo, x_hi, cap_minus_x=False, cap_plus_x=False, skip_edges=set()
+        )
+    )
+    tris.extend(
+        _extrude_yz_segment(
+            upper_poly, x_hi, w, cap_minus_x=False, cap_plus_x=True, skip_edges={upper_bottom_edge}
+        )
+    )
 
-    for ix in range(nx):
-        x0, x1 = xs[ix], xs[ix + 1]
-        for iy in range(ny):
-            y0, y1 = ys[iy], ys[iy + 1]
-            for iz in range(nz):
-                if not occupied(ix, iy, iz):
-                    continue
-                z0, z1 = zs[iz], zs[iz + 1]
-                # -X face (normal -1, 0, 0)
-                if not occupied(ix - 1, iy, iz):
-                    add_quad((x0, y0, z0), (x0, y0, z1), (x0, y1, z1), (x0, y1, z0))
-                # +X face (normal +1, 0, 0)
-                if not occupied(ix + 1, iy, iz):
-                    add_quad((x1, y0, z0), (x1, y1, z0), (x1, y1, z1), (x1, y0, z1))
-                # -Y face (normal 0, -1, 0)
-                if not occupied(ix, iy - 1, iz):
-                    add_quad((x0, y0, z0), (x1, y0, z0), (x1, y0, z1), (x0, y0, z1))
-                # +Y face (normal 0, +1, 0)
-                if not occupied(ix, iy + 1, iz):
-                    add_quad((x0, y1, z0), (x0, y1, z1), (x1, y1, z1), (x1, y1, z0))
-                # -Z face (normal 0, 0, -1)
-                if not occupied(ix, iy, iz - 1):
-                    add_quad((x0, y0, z0), (x0, y1, z0), (x1, y1, z0), (x1, y0, z0))
-                # +Z face (normal 0, 0, +1)
-                if not occupied(ix, iy, iz + 1):
-                    add_quad((x0, y0, z1), (x1, y0, z1), (x1, y1, z1), (x0, y1, z1))
+    # Left and right lower legs (glued to upper segments along Y = ch)
+    leg_poly: list[Vec2] = [(0.0, 0.0), (ch, 0.0), (ch, s), (0.0, s)]
+    leg_top_edge = ((ch, 0.0), (ch, s))
+    tris.extend(
+        _extrude_yz_segment(
+            leg_poly, 0.0, x_lo, cap_minus_x=True, cap_plus_x=True, skip_edges={leg_top_edge}
+        )
+    )
+    tris.extend(
+        _extrude_yz_segment(
+            leg_poly, x_hi, w, cap_minus_x=True, cap_plus_x=True, skip_edges={leg_top_edge}
+        )
+    )
     return tris
 
 
@@ -181,7 +275,7 @@ def _export_with_build123d(
     step_path: Path,
 ) -> dict[str, float]:
     """Compile exact OpenCASCADE B-rep solid via build123d and export STEP + STL."""
-    from build123d import Align, Box, Location, export_step, export_stl
+    from build123d import Align, Axis, Box, Location, chamfer, export_step, export_stl
 
     align = (Align.MIN, Align.MIN, Align.MIN)
     solid = Box(spec.width_mm, spec.height_mm, spec.mating_thickness_mm, align=align)
@@ -207,6 +301,17 @@ def _export_with_build123d(
         )
         solid = solid - cutout
 
+    if spec.lead_in_chamfer_mm > 0:
+        front_top_edges = [
+            e
+            for e in solid.edges().filter_by(Axis.X)
+            if abs(float(e.center().Y) - spec.height_mm) < 1e-4
+            and abs(float(e.center().Z)) < 1e-4
+        ]
+        if not front_top_edges:
+            raise RuntimeError("Could not locate front-top lead-in edge for chamfer")
+        solid = chamfer(front_top_edges, length=spec.lead_in_chamfer_mm)
+
     stl_path.parent.mkdir(parents=True, exist_ok=True)
     export_stl(solid, str(stl_path))
     export_step(solid, str(step_path))
@@ -221,7 +326,7 @@ def _export_with_build123d(
 
 
 def _export_with_stdlib_stl(spec: ShimGeometrySpec, stl_path: Path) -> dict[str, float]:
-    tris = _voxel_grid_manifold_triangles(spec)
+    tris = _shim_manifold_triangles(spec)
     _write_binary_stl(stl_path, tris, f"Spider Forge {TEMPLATE_NAME} {TEMPLATE_VERSION} {spec.label}")
     bx, by, bz = spec.expected_bbox_mm
     return {
@@ -231,15 +336,24 @@ def _export_with_stdlib_stl(spec: ShimGeometrySpec, stl_path: Path) -> dict[str,
     }
 
 
-def build_shim_spec_for_full_part(plan: CradleShimClearancePlan) -> ShimGeometrySpec:
+def build_shim_spec_for_full_part(
+    plan: CradleShimClearancePlan,
+    *,
+    thickness_override_mm: float | None = None,
+) -> ShimGeometrySpec:
     cutout_w = plan.cable_cutout_width_mm
     cutout_h = round(min(10.0, plan.shim_height_mm * 0.35), 6) if cutout_w else 0.0
+    mating_s = (
+        round(thickness_override_mm, 6)
+        if thickness_override_mm is not None
+        else plan.nominal_shim_thickness_mm
+    )
     return ShimGeometrySpec(
         label="full_shim",
         role="full_part",
         width_mm=plan.shim_width_mm,
         height_mm=plan.shim_height_mm,
-        mating_thickness_mm=plan.nominal_shim_thickness_mm,
+        mating_thickness_mm=mating_s,
         retainer_lip_height_mm=plan.retainer_lip_height_mm,
         retainer_lip_depth_mm=plan.retainer_lip_depth_mm,
         cable_cutout_width_mm=cutout_w,
@@ -273,39 +387,70 @@ def build_shim_specs_for_coupons(plan: CradleShimClearancePlan) -> list[ShimGeom
 def compute_params_hash(
     inputs: CradleShimInput,
     profile: PrinterProfile,
+    *,
+    source_coupon_trial_id: str | None = None,
+    thickness_override_mm: float | None = None,
 ) -> str:
     payload = {
         "template_name": TEMPLATE_NAME,
         "template_version": TEMPLATE_VERSION,
         "inputs": inputs.model_dump(mode="json"),
         "printer_profile": profile.model_dump(mode="json"),
+        "source_coupon_trial_id": source_coupon_trial_id,
+        "thickness_override_mm": thickness_override_mm,
     }
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()[:16]
 
 
-def build_cradle_shim_bundle(
-    inputs: CradleShimInput,
+def _compute_readiness(
+    *,
+    all_gates_passed: bool,
+    plan: CradleShimClearancePlan,
+    source_coupon_trial_id: str | None,
+    selected_coupon_variant: str | None,
+) -> tuple[FitReadiness, str]:
+    if not all_gates_passed:
+        return (
+            "BLOCKED",
+            "One or more deterministic CAD/mesh gates failed; inspect gate_report.failure_reasons before printing.",
+        )
+    if source_coupon_trial_id is not None:
+        return (
+            "READY_FROM_COUPON",
+            f"CAD/mesh gates passed using verified coupon trial '{source_coupon_trial_id}' "
+            f"({selected_coupon_variant}, {plan.nominal_shim_thickness_mm:.2f} mm). "
+            "Slice and print full_shim, then log the full_part trial in SQLite.",
+        )
+    if plan.binding_risk or plan.lateral_binding_risk or plan.depth_bottoming_risk:
+        return (
+            "COUPON_REQUIRED",
+            f"CAD/mesh gates passed, but worst-case remaining clearance is "
+            f"{plan.remaining_clearance_min_mm:.2f} mm (binding risk). "
+            "Print the fit-check coupon set first, record the winning coupon trial, "
+            "then run `promote-coupon` to generate the final full_shim.",
+        )
+    return (
+        "READY_WORST_CASE_CLEAR",
+        f"CAD/mesh gates passed and worst-case margins are positive "
+        f"(depth C_min={plan.remaining_clearance_min_mm:.2f} mm, "
+        f"lateral L_min={plan.lateral_clearance_min_mm:.2f} mm, "
+        f"depth margin M_min={plan.depth_margin_min_mm:.2f} mm). "
+        "Print a coupon to confirm feel or proceed directly to full_shim.",
+    )
+
+
+def _compile_specs(
+    specs: list[ShimGeometrySpec],
+    out_path: Path,
     profile: PrinterProfile,
     policy: dict,
-    out_dir: str | Path,
     *,
     force_stdlib_cad: bool = False,
-) -> BuildManifest:
-    """Compile full shim + printable coupon variants, run cad_gate, and write manifest.json."""
-    plan = plan_cradle_shim(inputs, profile, policy)
-    if not plan.feasible:
-        raise ValueError(
-            "Cannot build cradle_shim — clearance/printability checks failed: "
-            + "; ".join(plan.blocking_reasons)
-        )
-
-    out_path = Path(out_dir)
+) -> list[ArtifactRecord]:
     out_path.mkdir(parents=True, exist_ok=True)
     use_b123d = (not force_stdlib_cad) and has_build123d()
     backend_name = "build123d" if use_b123d else "stdlib_manifold_stl"
-
-    specs = [*build_shim_specs_for_coupons(plan), build_shim_spec_for_full_part(plan)]
     artifacts: list[ArtifactRecord] = []
 
     for spec in specs:
@@ -334,6 +479,41 @@ def build_cradle_shim_bundle(
                 gate_report=gate,
             )
         )
+    return artifacts
+
+
+def build_cradle_shim_bundle(
+    inputs: CradleShimInput,
+    profile: PrinterProfile,
+    policy: dict,
+    out_dir: str | Path,
+    *,
+    coupons_only: bool = False,
+    force_stdlib_cad: bool = False,
+) -> BuildManifest:
+    """Compile coupon variants (and optionally full shim), run cad_gate, write manifest.json."""
+    plan = plan_cradle_shim(inputs, profile, policy)
+    if not plan.feasible:
+        raise ValueError(
+            "Cannot build cradle_shim — clearance/printability checks failed: "
+            + "; ".join(plan.blocking_reasons)
+        )
+
+    specs = build_shim_specs_for_coupons(plan)
+    if not coupons_only:
+        specs.append(build_shim_spec_for_full_part(plan))
+
+    out_path = Path(out_dir)
+    artifacts = _compile_specs(
+        specs, out_path, profile, policy, force_stdlib_cad=force_stdlib_cad
+    )
+    all_passed = all(a.gate_report.passed for a in artifacts)
+    fit_readiness, next_step = _compute_readiness(
+        all_gates_passed=all_passed,
+        plan=plan,
+        source_coupon_trial_id=None,
+        selected_coupon_variant=None,
+    )
 
     build_id = f"bld_{uuid.uuid4().hex[:12]}"
     manifest = BuildManifest(
@@ -347,9 +527,123 @@ def build_cradle_shim_bundle(
         clearance_plan=plan,
         artifacts=artifacts,
         evidence_ids=list(inputs.evidence_ids),
-        all_gates_passed=all(a.gate_report.passed for a in artifacts),
+        source_coupon_trial_id=None,
+        selected_coupon_variant=None,
+        all_gates_passed=all_passed,
+        fit_readiness=fit_readiness,
+        next_step=next_step,
+    )
+    (out_path / "manifest.json").write_text(
+        manifest.model_dump_json(indent=2) + "\n", encoding="utf-8"
+    )
+    return manifest
+
+
+def build_full_shim_from_trial(
+    conn: sqlite3.Connection,
+    *,
+    trial_id: str,
+    out_dir: str | Path,
+    policy: dict,
+    force_stdlib_cad: bool = False,
+) -> BuildManifest:
+    """Generate a final full shim directly from a recorded PASS coupon trial.
+
+    Carries over the winning coupon's exact shim thickness, the source build's
+    printer profile and measured inputs, and records `source_coupon_trial_id`
+    in both `manifest.json` and SQLite `part_builds`.
+    """
+    trial = get_print_trial(conn, trial_id)
+    if trial is None:
+        raise ValueError(f"Print trial '{trial_id}' not found in database.")
+    if trial.artifact_role != "coupon":
+        raise ValueError(
+            f"Trial '{trial_id}' has artifact_role='{trial.artifact_role}'; "
+            "only a 'coupon' trial can be promoted to a full shim."
+        )
+    if trial.verdict != "PASS":
+        raise ValueError(
+            f"Trial '{trial_id}' has verdict='{trial.verdict}'; "
+            "only a PASS coupon trial can be promoted to a full shim."
+        )
+
+    source_manifest = get_part_build(conn, trial.part_build_id)
+    if source_manifest is None:
+        raise ValueError(
+            f"Source build '{trial.part_build_id}' for trial '{trial_id}' not found."
+        )
+
+    # Match the exact winning coupon artifact from the source manifest
+    matching_coupon = None
+    for art in source_manifest.artifacts:
+        if art.role != "coupon":
+            continue
+        short_name = art.label.removeprefix("coupon_")
+        if trial.variant_label in (art.label, short_name):
+            matching_coupon = art
+            break
+    if matching_coupon is None:
+        raise ValueError(
+            f"Coupon variant '{trial.variant_label}' not found in source build "
+            f"'{source_manifest.build_id}'."
+        )
+
+    winning_thickness = matching_coupon.shim_thickness_mm
+    profile = source_manifest.printer_profile
+    inputs = source_manifest.inputs
+
+    plan = plan_cradle_shim(
+        inputs,
+        profile,
+        policy,
+        override_shim_thickness_mm=winning_thickness,
+    )
+    if not plan.feasible:
+        raise ValueError(
+            f"Cannot promote coupon '{trial.variant_label}' ({winning_thickness:.2f} mm): "
+            + "; ".join(plan.blocking_reasons)
+        )
+
+    full_spec = build_shim_spec_for_full_part(
+        plan, thickness_override_mm=winning_thickness
+    )
+    out_path = Path(out_dir)
+    artifacts = _compile_specs(
+        [full_spec], out_path, profile, policy, force_stdlib_cad=force_stdlib_cad
+    )
+    all_passed = all(a.gate_report.passed for a in artifacts)
+    fit_readiness, next_step = _compute_readiness(
+        all_gates_passed=all_passed,
+        plan=plan,
+        source_coupon_trial_id=trial.id,
+        selected_coupon_variant=trial.variant_label,
     )
 
-    manifest_path = out_path / "manifest.json"
-    manifest_path.write_text(manifest.model_dump_json(indent=2) + "\n", encoding="utf-8")
+    build_id = f"bld_{uuid.uuid4().hex[:12]}"
+    manifest = BuildManifest(
+        build_id=build_id,
+        template_name=TEMPLATE_NAME,
+        template_version=TEMPLATE_VERSION,
+        created_at_utc=datetime.now(timezone.utc).isoformat(),
+        params_hash=compute_params_hash(
+            inputs,
+            profile,
+            source_coupon_trial_id=trial.id,
+            thickness_override_mm=winning_thickness,
+        ),
+        printer_profile=profile,
+        inputs=inputs,
+        clearance_plan=plan,
+        artifacts=artifacts,
+        evidence_ids=list(inputs.evidence_ids),
+        source_coupon_trial_id=trial.id,
+        selected_coupon_variant=trial.variant_label,
+        all_gates_passed=all_passed,
+        fit_readiness=fit_readiness,
+        next_step=next_step,
+    )
+    (out_path / "manifest.json").write_text(
+        manifest.model_dump_json(indent=2) + "\n", encoding="utf-8"
+    )
+    save_part_build(conn, manifest)
     return manifest
