@@ -31,6 +31,10 @@ from spider_forge.db import (
     save_part_build,
 )
 from spider_forge.intake import extract_from_photo, gate_intake_extract
+from spider_forge.passport_bridge import (
+    cradle_shim_input_from_hydration,
+    extract_cradle_request_from_passport,
+)
 from spider_forge.router import route_request
 from spider_forge.schemas import (
     BuildManifest,
@@ -525,15 +529,53 @@ def _cmd_record_trial(args: argparse.Namespace) -> int:
 
 
 def _cmd_import_passport(args: argparse.Namespace) -> int:
+    policy = load_contract()
+    profile = default_printer_profile(policy)
+    try:
+        followup_answers = _parse_answers(getattr(args, "answer", None) or [])
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
     conn = connect(args.db)
+    build_manifest = None
     try:
         counts = import_compatibility_passport(conn, args.source_db)
-    except (FileNotFoundError, ValueError, OSError) as exc:
+        hydration = extract_cradle_request_from_passport(
+            conn,
+            policy,
+            config_id=getattr(args, "config_id", None),
+            listing_id=getattr(args, "listing_id", None),
+            followup_answers=followup_answers,
+            charging_required_override=True if getattr(args, "charging_required", False) else None,
+        )
+        if getattr(args, "build_out_dir", None) and hydration.route_decision.outcome == "TEMPLATE_MATCH":
+            shim_inputs = cradle_shim_input_from_hydration(hydration)
+            build_manifest = build_cradle_shim_bundle(
+                shim_inputs,
+                profile,
+                policy,
+                args.build_out_dir,
+                coupons_only=bool(getattr(args, "coupons_only", False)),
+            )
+            save_part_build(conn, build_manifest)
+    except (FileNotFoundError, ValueError, RuntimeError, OSError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
     finally:
         conn.close()
-    print(json.dumps({"imported": counts}, indent=2))
+
+    payload = {
+        "imported": counts,
+        "hydration": hydration.model_dump(mode="json"),
+        "build_manifest": build_manifest.model_dump(mode="json") if build_manifest else None,
+    }
+    print(json.dumps(payload, indent=2))
+    if getattr(args, "build_out_dir", None):
+        if hydration.route_decision.outcome != "TEMPLATE_MATCH":
+            return 2
+        if build_manifest is not None and not build_manifest.all_gates_passed:
+            return 1
     return 0
 
 
@@ -733,9 +775,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_trial.add_argument("--notes", default="")
     p_trial.set_defaults(func=_cmd_record_trial)
 
-    p_imp = sub.add_parser("import-passport", help="Import hardware objects & evidence from Compatibility Passport SQLite")
+    p_imp = sub.add_parser(
+        "import-passport",
+        help="Import Compatibility Passport SQLite evidence, hydrate cradle_shim, and optionally build",
+    )
     p_imp.add_argument("--source-db", required=True)
     p_imp.add_argument("--db", required=True)
+    p_imp.add_argument("--config-id", default=None, help="Specific Compatibility Passport configuration id")
+    p_imp.add_argument("--listing-id", default=None, help="Specific Compatibility Passport listing id")
+    p_imp.add_argument(
+        "--answer",
+        action="append",
+        default=[],
+        help="Follow-up measurement as key=value_mm (repeatable, e.g. --answer slot_width_mm=78.0)",
+    )
+    p_imp.add_argument("--charging-required", action="store_true")
+    p_imp.add_argument("--build-out-dir", default=None)
+    p_imp.add_argument("--coupons-only", action="store_true")
     p_imp.set_defaults(func=_cmd_import_passport)
 
     p_report = sub.add_parser(

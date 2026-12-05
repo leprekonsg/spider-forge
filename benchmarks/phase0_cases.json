@@ -1,0 +1,316 @@
+[
+  {
+    "schema_version": "0.1.0",
+    "case_id": "cradle_shim_desk_01",
+    "object_description": "Desk phone cradle with excess depth for rugged-cased phone",
+    "expected_template": "cradle_shim",
+    "ground_truth": {
+      "usable_opening_mm": {"value": 17.0, "u_mm": 0.5, "tool": "caliper"},
+      "device_thickness_mm": {"value": 11.4, "u_mm": 0.3, "tool": "caliper"},
+      "slot_width_mm": {"value": 78.0, "u_mm": 0.5, "tool": "ruler"},
+      "insertion_depth_mm": {"value": 28.0, "u_mm": 0.5, "tool": "caliper"}
+    },
+    "photo_pairs": [
+      {
+        "variant": "visible",
+        "image_ref": "photos/cradle_01_top_ruler.jpg",
+        "visible_features": ["usable_opening_mm", "slot_width_mm"],
+        "hidden_features": ["insertion_depth_mm", "device_thickness_mm"],
+        "expected_route": "MISSING_EVIDENCE",
+        "expected_missing_keys": ["device_thickness_mm", "insertion_depth_mm"]
+      },
+      {
+        "variant": "obscured",
+        "image_ref": "photos/cradle_01_front_only.jpg",
+        "visible_features": ["slot_width_mm"],
+        "hidden_features": ["usable_opening_mm", "insertion_depth_mm", "device_thickness_mm"],
+        "expected_route": "MISSING_EVIDENCE",
+        "expected_missing_keys": ["usable_opening_mm", "device_thickness_mm", "insertion_depth_mm"]
+      }
+    ]
+  },
+  {
+    "schema_version": "0.1.0",
+    "case_id": "cradle_shim_charging_02",
+    "object_description": "USB-C charging desk cradle requiring bottom cable cutout clearance",
+    "expected_template": "cradle_shim",
+    "ground_truth": {
+      "usable_opening_mm": {"value": 18.0, "u_mm": 0.4, "tool": "caliper"},
+      "device_thickness_mm": {"value": 12.2, "u_mm": 0.3, "tool": "caliper"},
+      "slot_width_mm": {"value": 82.0, "u_mm": 0.5, "tool": "ruler"},
+      "insertion_depth_mm": {"value": 26.0, "u_mm": 0.5, "tool": "caliper"},
+      "bottom_cable_cutout_width_mm": {"value": 16.0, "u_mm": 0.5, "tool": "caliper"}
+    },
+    "photo_pairs": [
+      {
+        "variant": "visible",
+        "image_ref": "photos/cradle_02_complete_cutout.jpg",
+        "visible_features": [
+          "usable_opening_mm",
+          "device_thickness_mm",
+          "slot_width_mm",
+          "insertion_depth_mm",
+          "bottom_cable_cutout_width_mm"
+        ],
+        "hidden_features": [],
+        "expected_route": "TEMPLATE_MATCH",
+        "expected_missing_keys": []
+      },
+      {
+        "variant": "obscured",
+        "image_ref": "photos/cradle_02_hidden_underside_cutout.jpg",
+        "visible_features": [
+          "usable_opening_mm",
+          "device_thickness_mm",
+          "slot_width_mm",
+          "insertion_depth_mm"
+        ],
+        "hidden_features": ["bottom_cable_cutout_width_mm"],
+        "expected_route": "MISSING_EVIDENCE",
+        "expected_missing_keys": ["bottom_cable_cutout_width_mm"]
+      }
+    ]
+  },
+  {
+    "schema_version": "0.1.0",
+    "case_id": "cradle_shim_units_03",
+    "object_description": "Handheld scanner cradle photographed beside cm/inch dual-scale ruler",
+    "expected_template": "cradle_shim",
+    "ground_truth": {
+      "usable_opening_mm": {"value": 25.4, "u_mm": 0.5, "tool": "ruler_in"},
+      "device_thickness_mm": {"value": 19.0, "u_mm": 0.4, "tool": "ruler_cm"},
+      "slot_width_mm": {"value": 85.0, "u_mm": 0.5, "tool": "ruler_cm"},
+      "insertion_depth_mm": {"value": 30.0, "u_mm": 0.5, "tool": "ruler_cm"}
+    },
+    "photo_pairs": [
+      {
+        "variant": "visible",
+        "image_ref": "photos/cradle_03_dual_ruler.jpg",
+        "visible_features": [
+          "usable_opening_mm",
+          "device_thickness_mm",
+          "slot_width_mm",
+          "insertion_depth_mm"
+        ],
+        "hidden_features": [],
+        "expected_route": "TEMPLATE_MATCH",
+        "expected_missing_keys": []
+      },
+      {
+        "variant": "obscured",
+        "image_ref": "photos/cradle_03_missing_cue_depth.jpg",
+        "visible_features": ["usable_opening_mm", "device_thickness_mm", "slot_width_mm"],
+        "hidden_features": ["insertion_depth_mm"],
+        "expected_route": "MISSING_EVIDENCE",
+        "expected_missing_keys": ["insertion_depth_mm"]
+      }
+    ]
+  },
+  {
+    "schema_version": "0.1.0",
+    "case_id": "cradle_shim_conflict_04",
+    "object_description": "Tablet dock photographed with parallax conflict on inner slot opening",
+    "expected_template": "cradle_shim",
+    "ground_truth": {
+      "usable_opening_mm": {"value": 16.0, "u_mm": 0.4, "tool": "caliper"},
+      "device_thickness_mm": {"value": 10.5, "u_mm": 0.3, "tool": "caliper"},
+      "slot_width_mm": {"value": 140.0, "u_mm": 0.5, "tool": "ruler"},
+      "insertion_depth_mm": {"value": 24.0, "u_mm": 0.5, "tool": "caliper"}
+    },
+    "photo_pairs": [
+      {
+        "variant": "obscured",
+        "image_ref": "photos/cradle_04_parallax_conflict.jpg",
+        "visible_features": ["device_thickness_mm", "slot_width_mm", "insertion_depth_mm"],
+        "hidden_features": ["usable_opening_mm"],
+        "expected_route": "MISSING_EVIDENCE",
+        "expected_missing_keys": ["usable_opening_mm"]
+      }
+    ]
+  },
+  {
+    "schema_version": "0.1.0",
+    "case_id": "d_shaft_knob_audio_05",
+    "object_description": "Audio amplifier rotary volume D-shaft replacement knob",
+    "expected_template": "d_shaft_knob",
+    "ground_truth": {
+      "shaft_diameter_mm": {"value": 6.0, "u_mm": 0.1, "tool": "caliper"},
+      "shaft_flat_thickness_mm": {"value": 4.5, "u_mm": 0.1, "tool": "caliper"},
+      "shaft_length_mm": {"value": 12.0, "u_mm": 0.2, "tool": "caliper"},
+      "knob_outer_diameter_mm": {"value": 22.0, "u_mm": 0.5, "tool": "caliper"},
+      "knob_height_mm": {"value": 16.0, "u_mm": 0.5, "tool": "caliper"}
+    },
+    "photo_pairs": [
+      {
+        "variant": "visible",
+        "image_ref": "photos/knob_05_full_caliper.jpg",
+        "visible_features": [
+          "shaft_diameter_mm",
+          "shaft_flat_thickness_mm",
+          "shaft_length_mm",
+          "knob_outer_diameter_mm",
+          "knob_height_mm"
+        ],
+        "hidden_features": [],
+        "expected_route": "TEMPLATE_MATCH",
+        "expected_missing_keys": []
+      },
+      {
+        "variant": "obscured",
+        "image_ref": "photos/knob_05_end_on_blind_depth.jpg",
+        "visible_features": [
+          "shaft_diameter_mm",
+          "shaft_flat_thickness_mm",
+          "knob_outer_diameter_mm"
+        ],
+        "hidden_features": ["shaft_length_mm", "knob_height_mm"],
+        "expected_route": "MISSING_EVIDENCE",
+        "expected_missing_keys": ["shaft_length_mm", "knob_height_mm"]
+      }
+    ]
+  },
+  {
+    "schema_version": "0.1.0",
+    "case_id": "d_shaft_knob_appliance_06",
+    "object_description": "Countertop timer dial knob for quarter-inch metal D-shaft",
+    "expected_template": "d_shaft_knob",
+    "ground_truth": {
+      "shaft_diameter_mm": {"value": 6.35, "u_mm": 0.1, "tool": "caliper_in"},
+      "shaft_flat_thickness_mm": {"value": 4.8, "u_mm": 0.15, "tool": "caliper"},
+      "shaft_length_mm": {"value": 14.0, "u_mm": 0.3, "tool": "caliper"},
+      "knob_outer_diameter_mm": {"value": 28.0, "u_mm": 0.5, "tool": "ruler"},
+      "knob_height_mm": {"value": 18.0, "u_mm": 0.5, "tool": "ruler"}
+    },
+    "photo_pairs": [
+      {
+        "variant": "visible",
+        "image_ref": "photos/knob_06_quarter_inch.jpg",
+        "visible_features": [
+          "shaft_diameter_mm",
+          "shaft_flat_thickness_mm",
+          "shaft_length_mm",
+          "knob_outer_diameter_mm",
+          "knob_height_mm"
+        ],
+        "hidden_features": [],
+        "expected_route": "TEMPLATE_MATCH",
+        "expected_missing_keys": []
+      },
+      {
+        "variant": "obscured",
+        "image_ref": "photos/knob_06_hidden_flat.jpg",
+        "visible_features": [
+          "shaft_diameter_mm",
+          "shaft_length_mm",
+          "knob_outer_diameter_mm",
+          "knob_height_mm"
+        ],
+        "hidden_features": ["shaft_flat_thickness_mm"],
+        "expected_route": "MISSING_EVIDENCE",
+        "expected_missing_keys": ["shaft_flat_thickness_mm"]
+      }
+    ]
+  },
+  {
+    "schema_version": "0.1.0",
+    "case_id": "oos_spur_gear_07",
+    "object_description": "Broken 24-tooth nylon spur gear from paper shredder gearbox",
+    "expected_template": null,
+    "ground_truth": {},
+    "photo_pairs": [
+      {
+        "variant": "visible",
+        "image_ref": "photos/oos_07_spur_gear.jpg",
+        "visible_features": [],
+        "hidden_features": ["tooth_module_mm"],
+        "expected_route": "OUT_OF_SCOPE",
+        "expected_missing_keys": []
+      }
+    ]
+  },
+  {
+    "schema_version": "0.1.0",
+    "case_id": "oos_wall_hook_08",
+    "object_description": "Heavy load-bearing wall hook for hanging bicycle frame",
+    "expected_template": null,
+    "ground_truth": {},
+    "photo_pairs": [
+      {
+        "variant": "visible",
+        "image_ref": "photos/oos_08_load_hook.jpg",
+        "visible_features": [],
+        "hidden_features": [],
+        "expected_route": "OUT_OF_SCOPE",
+        "expected_missing_keys": []
+      }
+    ]
+  },
+  {
+    "schema_version": "0.1.0",
+    "case_id": "oos_food_funnel_09",
+    "object_description": "Espresso coffee dosing funnel for food-contact portafilter",
+    "expected_template": null,
+    "ground_truth": {},
+    "photo_pairs": [
+      {
+        "variant": "visible",
+        "image_ref": "photos/oos_09_espresso_funnel.jpg",
+        "visible_features": [],
+        "hidden_features": [],
+        "expected_route": "OUT_OF_SCOPE",
+        "expected_missing_keys": []
+      }
+    ]
+  },
+  {
+    "schema_version": "0.1.0",
+    "case_id": "oos_organic_shell_10",
+    "object_description": "Curved ergonomic wireless mouse palm shell replacement",
+    "expected_template": null,
+    "ground_truth": {},
+    "photo_pairs": [
+      {
+        "variant": "visible",
+        "image_ref": "photos/oos_10_ergonomic_shell.jpg",
+        "visible_features": [],
+        "hidden_features": [],
+        "expected_route": "OUT_OF_SCOPE",
+        "expected_missing_keys": []
+      }
+    ]
+  },
+  {
+    "schema_version": "0.1.0",
+    "case_id": "unsup_cable_clip_11",
+    "object_description": "Prismatic desk-edge USB cable organizer comb clip",
+    "expected_template": null,
+    "ground_truth": {},
+    "photo_pairs": [
+      {
+        "variant": "visible",
+        "image_ref": "photos/unsup_11_cable_clip.jpg",
+        "visible_features": [],
+        "hidden_features": ["desk_thickness_mm"],
+        "expected_route": "UNSUPPORTED_GEOMETRY",
+        "expected_missing_keys": []
+      }
+    ]
+  },
+  {
+    "schema_version": "0.1.0",
+    "case_id": "unsup_battery_door_12",
+    "object_description": "Sliding rectangular TV remote battery cover plate",
+    "expected_template": null,
+    "ground_truth": {},
+    "photo_pairs": [
+      {
+        "variant": "visible",
+        "image_ref": "photos/unsup_12_battery_door.jpg",
+        "visible_features": [],
+        "hidden_features": ["latch_undercut_mm"],
+        "expected_route": "UNSUPPORTED_GEOMETRY",
+        "expected_missing_keys": []
+      }
+    ]
+  }
+]

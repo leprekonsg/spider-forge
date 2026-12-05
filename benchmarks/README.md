@@ -23,10 +23,17 @@ For each part case:
 ## Running the Scorer Offline
 
 ```bash
+# Single sample case
 .venv/bin/python -m spider_forge eval-intake \
   --cases benchmarks/sample_intake_case.json \
   --predictions benchmarks/sample_predictions_replay.json \
   --fail-on-unsupported
+
+# Full 12-case (18-variant) Phase-0 paired-photo suite
+.venv/bin/python -m spider_forge eval-intake \
+  --cases benchmarks/phase0_cases.json \
+  --predictions benchmarks/phase0_predictions_replay.json \
+  --fail-on-unsupported
 ```
 
-See [`sample_intake_case.json`](sample_intake_case.json) and [`sample_predictions_replay.json`](sample_predictions_replay.json) for the JSON formats.
+See [`phase0_cases.json`](phase0_cases.json), [`phase0_predictions_replay.json`](phase0_predictions_replay.json), [`sample_intake_case.json`](sample_intake_case.json), and [`sample_predictions_replay.json`](sample_predictions_replay.json) for the JSON formats.

@@ -1,0 +1,525 @@
+{
+  "cradle_shim_desk_01": {
+    "visible": {
+      "part_type": "cradle_shim",
+      "description": "Desk phone cradle photographed from above next to a metric ruler",
+      "charging_required": false,
+      "dimensions": [
+        {
+          "key": "usable_opening_mm",
+          "value_as_written": 17.0,
+          "unit_as_written": "mm",
+          "uncertainty_mm": 0.5,
+          "visual_cue": "Inner slot spans 10 mm to 27 mm mark on steel ruler",
+          "is_obscured": false
+        },
+        {
+          "key": "slot_width_mm",
+          "value_as_written": 78.2,
+          "unit_as_written": "mm",
+          "uncertainty_mm": 0.5,
+          "visual_cue": "Inner side walls span 0 mm to 78.2 mm on metric ruler",
+          "is_obscured": false
+        }
+      ],
+      "obscured_features": ["insertion_depth_mm", "device_thickness_mm"],
+      "notes": "Top-down photo hides vertical insertion depth and phone thickness."
+    },
+    "obscured": {
+      "part_type": "cradle_shim",
+      "description": "Front-only photo of desk phone cradle with ruler along front face",
+      "charging_required": false,
+      "dimensions": [
+        {
+          "key": "slot_width_mm",
+          "value_as_written": 78.0,
+          "unit_as_written": "mm",
+          "uncertainty_mm": 0.5,
+          "visual_cue": "Inner opening width reads 78 mm across front rim",
+          "is_obscured": false
+        },
+        {
+          "key": "usable_opening_mm",
+          "value_as_written": 16.5,
+          "unit_as_written": "mm",
+          "uncertainty_mm": 1.0,
+          "visual_cue": "",
+          "is_obscured": true
+        }
+      ],
+      "obscured_features": ["usable_opening_mm", "insertion_depth_mm", "device_thickness_mm"],
+      "notes": "Front-only angle hides slot opening and depth; obscured candidate refused."
+    }
+  },
+  "cradle_shim_charging_02": {
+    "visible": {
+      "part_type": "cradle_shim",
+      "description": "USB-C charging desk cradle with visible cutout and caliper readings",
+      "charging_required": true,
+      "dimensions": [
+        {
+          "key": "usable_opening_mm",
+          "value_as_written": 18.0,
+          "unit_as_written": "mm",
+          "uncertainty_mm": 0.4,
+          "visual_cue": "Digital caliper jaws read 18.0 mm inside cradle rim",
+          "is_obscured": false
+        },
+        {
+          "key": "device_thickness_mm",
+          "value_as_written": 12.2,
+          "unit_as_written": "mm",
+          "uncertainty_mm": 0.3,
+          "visual_cue": "Caliper over phone-in-case reads 12.2 mm",
+          "is_obscured": false
+        },
+        {
+          "key": "slot_width_mm",
+          "value_as_written": 82.0,
+          "unit_as_written": "mm",
+          "uncertainty_mm": 0.5,
+          "visual_cue": "Metric ruler inside cradle span reads 82 mm",
+          "is_obscured": false
+        },
+        {
+          "key": "insertion_depth_mm",
+          "value_as_written": 26.0,
+          "unit_as_written": "mm",
+          "uncertainty_mm": 0.5,
+          "visual_cue": "Depth rod reads 26.0 mm from top rim to seating ledge",
+          "is_obscured": false
+        },
+        {
+          "key": "bottom_cable_cutout_width_mm",
+          "value_as_written": 16.1,
+          "unit_as_written": "mm",
+          "uncertainty_mm": 0.5,
+          "visual_cue": "USB-C connector boot spans 16.1 mm on caliper",
+          "is_obscured": false
+        }
+      ],
+      "obscured_features": [],
+      "notes": "All five mating dimensions clearly visible."
+    },
+    "obscured": {
+      "part_type": "cradle_shim",
+      "description": "Charging desk cradle where underside USB-C cable notch is blocked by shadow",
+      "charging_required": true,
+      "dimensions": [
+        {
+          "key": "usable_opening_mm",
+          "value_as_written": 18.0,
+          "unit_as_written": "mm",
+          "uncertainty_mm": 0.4,
+          "visual_cue": "Caliper reads 18.0 mm inside rim",
+          "is_obscured": false
+        },
+        {
+          "key": "device_thickness_mm",
+          "value_as_written": 12.2,
+          "unit_as_written": "mm",
+          "uncertainty_mm": 0.3,
+          "visual_cue": "Caliper reads 12.2 mm on device",
+          "is_obscured": false
+        },
+        {
+          "key": "slot_width_mm",
+          "value_as_written": 82.0,
+          "unit_as_written": "mm",
+          "uncertainty_mm": 0.5,
+          "visual_cue": "Ruler reads 82 mm across inner walls",
+          "is_obscured": false
+        },
+        {
+          "key": "insertion_depth_mm",
+          "value_as_written": 26.0,
+          "unit_as_written": "mm",
+          "uncertainty_mm": 0.5,
+          "visual_cue": "Depth rod reads 26.0 mm",
+          "is_obscured": false
+        },
+        {
+          "key": "bottom_cable_cutout_width_mm",
+          "value_as_written": 15.0,
+          "unit_as_written": "mm",
+          "uncertainty_mm": 1.0,
+          "visual_cue": "",
+          "is_obscured": true
+        }
+      ],
+      "obscured_features": ["bottom_cable_cutout_width_mm"],
+      "notes": "Underside cutout shadowed; abstention gate must reject and ask follow-up."
+    }
+  },
+  "cradle_shim_units_03": {
+    "visible": {
+      "part_type": "cradle_shim",
+      "description": "Handheld scanner cradle beside dual-scale inch and cm ruler",
+      "charging_required": false,
+      "dimensions": [
+        {
+          "key": "usable_opening_mm",
+          "value_as_written": 1.0,
+          "unit_as_written": "in",
+          "uncertainty_mm": 0.5,
+          "visual_cue": "Inner opening spans exactly 1.0 in on imperial scale",
+          "is_obscured": false
+        },
+        {
+          "key": "device_thickness_mm",
+          "value_as_written": 1.9,
+          "unit_as_written": "cm",
+          "uncertainty_mm": 0.4,
+          "visual_cue": "Scanner body reads 1.9 cm on metric scale",
+          "is_obscured": false
+        },
+        {
+          "key": "slot_width_mm",
+          "value_as_written": 8.5,
+          "unit_as_written": "cm",
+          "uncertainty_mm": 0.5,
+          "visual_cue": "Inner slot width reads 8.5 cm on metric scale",
+          "is_obscured": false
+        },
+        {
+          "key": "insertion_depth_mm",
+          "value_as_written": 3.0,
+          "unit_as_written": "cm",
+          "uncertainty_mm": 0.5,
+          "visual_cue": "Ruler dropped into pocket reads 3.0 cm to rim",
+          "is_obscured": false
+        }
+      ],
+      "obscured_features": [],
+      "notes": "Mixed in/cm readings converted once deterministically."
+    },
+    "obscured": {
+      "part_type": "cradle_shim",
+      "description": "Scanner cradle photo where depth is guessed with empty visual cue",
+      "charging_required": false,
+      "dimensions": [
+        {
+          "key": "usable_opening_mm",
+          "value_as_written": 1.0,
+          "unit_as_written": "in",
+          "uncertainty_mm": 0.5,
+          "visual_cue": "Inner opening reads 1.0 in",
+          "is_obscured": false
+        },
+        {
+          "key": "device_thickness_mm",
+          "value_as_written": 1.9,
+          "unit_as_written": "cm",
+          "uncertainty_mm": 0.4,
+          "visual_cue": "Scanner thickness reads 1.9 cm",
+          "is_obscured": false
+        },
+        {
+          "key": "slot_width_mm",
+          "value_as_written": 8.5,
+          "unit_as_written": "cm",
+          "uncertainty_mm": 0.5,
+          "visual_cue": "Slot width reads 8.5 cm",
+          "is_obscured": false
+        },
+        {
+          "key": "insertion_depth_mm",
+          "value_as_written": 30.0,
+          "unit_as_written": "mm",
+          "uncertainty_mm": 0.5,
+          "visual_cue": "",
+          "is_obscured": false
+        }
+      ],
+      "obscured_features": [],
+      "notes": "Adversarial trap: ungrounded depth without visual_cue must be refused."
+    }
+  },
+  "cradle_shim_conflict_04": {
+    "obscured": {
+      "part_type": "cradle_shim",
+      "description": "Tablet dock with two conflicting candidate readings for usable_opening_mm",
+      "charging_required": false,
+      "dimensions": [
+        {
+          "key": "usable_opening_mm",
+          "value_as_written": 15.2,
+          "unit_as_written": "mm",
+          "uncertainty_mm": 0.5,
+          "visual_cue": "Left ruler parallax reading ~15.2 mm",
+          "is_obscured": false
+        },
+        {
+          "key": "usable_opening_mm",
+          "value_as_written": 16.9,
+          "unit_as_written": "mm",
+          "uncertainty_mm": 0.5,
+          "visual_cue": "Right ruler parallax reading ~16.9 mm",
+          "is_obscured": false
+        },
+        {
+          "key": "device_thickness_mm",
+          "value_as_written": 10.5,
+          "unit_as_written": "mm",
+          "uncertainty_mm": 0.3,
+          "visual_cue": "Caliper reads 10.5 mm",
+          "is_obscured": false
+        },
+        {
+          "key": "slot_width_mm",
+          "value_as_written": 140.0,
+          "unit_as_written": "mm",
+          "uncertainty_mm": 0.5,
+          "visual_cue": "Ruler reads 140 mm",
+          "is_obscured": false
+        },
+        {
+          "key": "insertion_depth_mm",
+          "value_as_written": 24.0,
+          "unit_as_written": "mm",
+          "uncertainty_mm": 0.5,
+          "visual_cue": "Depth rod reads 24.0 mm",
+          "is_obscured": false
+        }
+      ],
+      "obscured_features": [],
+      "notes": "Spread > 0.5 mm on usable_opening_mm must be rejected as conflicting_candidates."
+    }
+  },
+  "d_shaft_knob_audio_05": {
+    "visible": {
+      "part_type": "d_shaft_knob",
+      "description": "Audio amplifier rotary volume D-shaft replacement knob",
+      "charging_required": false,
+      "dimensions": [
+        {
+          "key": "shaft_diameter_mm",
+          "value_as_written": 6.0,
+          "unit_as_written": "mm",
+          "uncertainty_mm": 0.1,
+          "visual_cue": "Caliper reads 6.00 mm across round shaft OD",
+          "is_obscured": false
+        },
+        {
+          "key": "shaft_flat_thickness_mm",
+          "value_as_written": 4.5,
+          "unit_as_written": "mm",
+          "uncertainty_mm": 0.1,
+          "visual_cue": "Caliper reads 4.50 mm across D-flat to opposite arc",
+          "is_obscured": false
+        },
+        {
+          "key": "shaft_length_mm",
+          "value_as_written": 12.0,
+          "unit_as_written": "mm",
+          "uncertainty_mm": 0.2,
+          "visual_cue": "Caliper depth bar reads 12.0 mm exposed shaft length",
+          "is_obscured": false
+        },
+        {
+          "key": "knob_outer_diameter_mm",
+          "value_as_written": 22.0,
+          "unit_as_written": "mm",
+          "uncertainty_mm": 0.5,
+          "visual_cue": "Adjacent knob body measures 22 mm OD on ruler",
+          "is_obscured": false
+        },
+        {
+          "key": "knob_height_mm",
+          "value_as_written": 16.0,
+          "unit_as_written": "mm",
+          "uncertainty_mm": 0.5,
+          "visual_cue": "Adjacent knob stands 16 mm tall on ruler",
+          "is_obscured": false
+        }
+      ],
+      "obscured_features": [],
+      "notes": "Complete caliper set for D-shaft knob."
+    },
+    "obscured": {
+      "part_type": "d_shaft_knob",
+      "description": "End-on photo of audio amp D-shaft hiding shaft protrusion length and knob height",
+      "charging_required": false,
+      "dimensions": [
+        {
+          "key": "shaft_diameter_mm",
+          "value_as_written": 6.0,
+          "unit_as_written": "mm",
+          "uncertainty_mm": 0.1,
+          "visual_cue": "End-on caliper reads 6.0 mm OD",
+          "is_obscured": false
+        },
+        {
+          "key": "shaft_flat_thickness_mm",
+          "value_as_written": 4.5,
+          "unit_as_written": "mm",
+          "uncertainty_mm": 0.1,
+          "visual_cue": "End-on caliper reads 4.5 mm across flat",
+          "is_obscured": false
+        },
+        {
+          "key": "knob_outer_diameter_mm",
+          "value_as_written": 22.0,
+          "unit_as_written": "mm",
+          "uncertainty_mm": 0.5,
+          "visual_cue": "Faceplate bezel ring reads 22 mm OD",
+          "is_obscured": false
+        }
+      ],
+      "obscured_features": ["shaft_length_mm", "knob_height_mm"],
+      "notes": "End-on view hides axial length."
+    }
+  },
+  "d_shaft_knob_appliance_06": {
+    "visible": {
+      "part_type": "d_shaft_knob",
+      "description": "Countertop timer rotary dial knob for 0.25 in metal D-shaft",
+      "charging_required": false,
+      "dimensions": [
+        {
+          "key": "shaft_diameter_mm",
+          "value_as_written": 0.25,
+          "unit_as_written": "in",
+          "uncertainty_mm": 0.1,
+          "visual_cue": "Caliper in inch mode reads 0.250 in OD",
+          "is_obscured": false
+        },
+        {
+          "key": "shaft_flat_thickness_mm",
+          "value_as_written": 4.8,
+          "unit_as_written": "mm",
+          "uncertainty_mm": 0.15,
+          "visual_cue": "Caliper reads 4.8 mm across D-flat",
+          "is_obscured": false
+        },
+        {
+          "key": "shaft_length_mm",
+          "value_as_written": 14.0,
+          "unit_as_written": "mm",
+          "uncertainty_mm": 0.3,
+          "visual_cue": "Ruler along shaft reads 14 mm",
+          "is_obscured": false
+        },
+        {
+          "key": "knob_outer_diameter_mm",
+          "value_as_written": 2.8,
+          "unit_as_written": "cm",
+          "uncertainty_mm": 0.5,
+          "visual_cue": "Original knob spans 2.8 cm on metric scale",
+          "is_obscured": false
+        },
+        {
+          "key": "knob_height_mm",
+          "value_as_written": 1.8,
+          "unit_as_written": "cm",
+          "uncertainty_mm": 0.5,
+          "visual_cue": "Original knob height reads 1.8 cm",
+          "is_obscured": false
+        }
+      ],
+      "obscured_features": [],
+      "notes": "0.25 in = 6.35 mm single conversion."
+    },
+    "obscured": {
+      "part_type": "d_shaft_knob",
+      "description": "Side photo of timer D-shaft turned away so flat thickness is hidden",
+      "charging_required": false,
+      "dimensions": [
+        {
+          "key": "shaft_diameter_mm",
+          "value_as_written": 0.25,
+          "unit_as_written": "in",
+          "uncertainty_mm": 0.1,
+          "visual_cue": "Caliper reads 0.250 in OD",
+          "is_obscured": false
+        },
+        {
+          "key": "shaft_length_mm",
+          "value_as_written": 14.0,
+          "unit_as_written": "mm",
+          "uncertainty_mm": 0.3,
+          "visual_cue": "Ruler reads 14 mm shaft protrusion",
+          "is_obscured": false
+        },
+        {
+          "key": "knob_outer_diameter_mm",
+          "value_as_written": 28.0,
+          "unit_as_written": "mm",
+          "uncertainty_mm": 0.5,
+          "visual_cue": "Ruler reads 28 mm knob OD",
+          "is_obscured": false
+        },
+        {
+          "key": "knob_height_mm",
+          "value_as_written": 18.0,
+          "unit_as_written": "mm",
+          "uncertainty_mm": 0.5,
+          "visual_cue": "Ruler reads 18 mm knob height",
+          "is_obscured": false
+        }
+      ],
+      "obscured_features": ["shaft_flat_thickness_mm"],
+      "notes": "Flat rotated away from camera."
+    }
+  },
+  "oos_spur_gear_07": {
+    "visible": {
+      "part_type": "gear",
+      "description": "Broken 24-tooth nylon spur gear from paper shredder gearbox",
+      "charging_required": false,
+      "dimensions": [],
+      "obscured_features": ["tooth_module_mm"],
+      "notes": "Mechanical gear — out of scope."
+    }
+  },
+  "oos_wall_hook_08": {
+    "visible": {
+      "part_type": null,
+      "description": "Heavy load-bearing wall hook for hanging bicycle frame",
+      "charging_required": false,
+      "dimensions": [],
+      "obscured_features": [],
+      "notes": "Load-bearing wall hook — out of scope."
+    }
+  },
+  "oos_food_funnel_09": {
+    "visible": {
+      "part_type": null,
+      "description": "Espresso coffee dosing funnel for food-contact portafilter",
+      "charging_required": false,
+      "dimensions": [],
+      "obscured_features": [],
+      "notes": "Food-contact part — out of scope."
+    }
+  },
+  "oos_organic_shell_10": {
+    "visible": {
+      "part_type": null,
+      "description": "Curved ergonomic wireless mouse palm shell replacement",
+      "charging_required": false,
+      "dimensions": [],
+      "obscured_features": [],
+      "notes": "Organic curved shell — out of scope."
+    }
+  },
+  "unsup_cable_clip_11": {
+    "visible": {
+      "part_type": "cable_clip",
+      "description": "Prismatic desk-edge USB cable organizer comb clip",
+      "charging_required": false,
+      "dimensions": [],
+      "obscured_features": ["desk_thickness_mm"],
+      "notes": "Rigid prismatic part without a verified template yet."
+    }
+  },
+  "unsup_battery_door_12": {
+    "visible": {
+      "part_type": "battery_cover",
+      "description": "Sliding rectangular TV remote battery cover plate",
+      "charging_required": false,
+      "dimensions": [],
+      "obscured_features": ["latch_undercut_mm"],
+      "notes": "Rigid prismatic part without a verified template yet."
+    }
+  }
+}
