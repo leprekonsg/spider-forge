@@ -9,6 +9,8 @@ Serves a static single-page UI (zero CDN scripts, zero innerHTML) for:
 
 from __future__ import annotations
 
+import base64
+import binascii
 import json
 import os
 import re
@@ -24,17 +26,33 @@ from spider_forge.db import (
     connect,
     get_part_build,
     get_print_trial,
+    get_printer_profile,
     list_print_trials,
+    list_printer_profiles,
+    list_unsupported_requests,
+    log_unsupported_request,
     paired_trial_report,
+    record_measurement_evidence,
     record_print_trial,
     save_part_build,
+    upsert_printer_profile,
 )
+from spider_forge.intake import (
+    MAX_PHOTO_UPLOAD_BYTES,
+    PhotoIntakeExtract,
+    PhotoUploadError,
+    extract_from_photo_bytes,
+    gate_intake_extract,
+)
+from spider_forge.router import route_request
 from spider_forge.schemas import (
     ArtifactRole,
     BuildManifest,
     CradleShimInput,
     DShaftKnobInput,
+    PartRequest,
     PrintTrialRecord,
+    PrinterProfile,
     TrialVerdict,
     derive_trial_verdict,
     upgrade_manifest_dict,
@@ -50,15 +68,60 @@ from spider_forge.templates.d_shaft_knob import (
 from spider_forge.tolerance import plan_cradle_shim, plan_d_shaft_knob
 
 STATIC_DIR = REPO_ROOT / "static"
+FONTS_DIR = STATIC_DIR / "fonts"
+SAMPLE_PHOTO_REPLAY_PATH = REPO_ROOT / "benchmarks" / "sample_photo_replay.json"
 BUILD_ID_RE = re.compile(r"^bld_[a-f0-9]{12}$")
+FONT_FILE_RE = re.compile(r"^[a-z0-9-]+\.woff2$")
+PROFILE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,47}$")
+MAX_BASE64_CHARS = ((MAX_PHOTO_UPLOAD_BYTES + 2) // 3) * 4 + 64
+
+
+class ShimPlanRequest(CradleShimInput):
+    printer_profile_id: str | None = None
 
 
 class ShimBuildRequest(CradleShimInput):
     coupons_only: bool = True
+    printer_profile_id: str | None = None
+
+
+class KnobPlanRequest(DShaftKnobInput):
+    printer_profile_id: str | None = None
 
 
 class KnobBuildRequest(DShaftKnobInput):
     coupons_only: bool = True
+    printer_profile_id: str | None = None
+
+
+class RouteWebRequest(BaseModel):
+    description: str = ""
+    part_type: str | None = None
+    charging_required: bool = False
+    measurements: dict[str, float] = Field(default_factory=dict)
+
+
+class IntakeWebRequest(BaseModel):
+    description: str = ""
+    part_type: str | None = None
+    charging_required: bool = False
+    image_base64: str | None = None
+    image_mime_type: str | None = None
+    replay_extract: PhotoIntakeExtract | None = None
+    use_sample_replay: bool = False
+    followup_answers: dict[str, float] = Field(default_factory=dict)
+
+
+class PrinterProfileRequest(BaseModel):
+    id: str
+    name: str
+    nozzle_diameter_mm: float = Field(gt=0, le=2.0)
+    min_wall_perimeters: int = Field(default=3, ge=1, le=12)
+    min_wall_mm: float = Field(default=1.2, gt=0, le=10.0)
+    u_print_mm: float = Field(default=0.2, ge=0.0, le=2.0)
+    material: str = Field(default="PLA", min_length=1, max_length=40)
+    slicer_profile: str = Field(default="0.20mm_standard", min_length=1, max_length=64)
+    layer_height_mm: float = Field(default=0.2, gt=0, le=1.2)
 
 
 class TrialCreateRequest(BaseModel):
@@ -171,12 +234,38 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
     def serve_css():
         return FileResponse(STATIC_DIR / "style.css", media_type="text/css")
 
+    @app.get("/static/fonts/{filename}", include_in_schema=False)
+    def serve_font(filename: str):
+        if FONT_FILE_RE.fullmatch(filename) is None:
+            raise HTTPException(status_code=404, detail="Font not found.")
+        target = (FONTS_DIR / filename).resolve()
+        if not target.is_file() or not target.is_relative_to(FONTS_DIR.resolve()):
+            raise HTTPException(status_code=404, detail="Font not found.")
+        return FileResponse(target, media_type="font/woff2")
+
+    def _resolve_profile(conn, policy: dict, profile_id: str | None) -> PrinterProfile:
+        default_prof = default_printer_profile(policy)
+        if not profile_id or profile_id == default_prof.id:
+            if get_printer_profile(conn, default_prof.id) is None:
+                upsert_printer_profile(conn, default_prof)
+            return get_printer_profile(conn, default_prof.id) or default_prof
+        found = get_printer_profile(conn, profile_id)
+        if found is None:
+            raise HTTPException(status_code=404, detail=f"Printer profile '{profile_id}' not found.")
+        return found
+
+    def _serialize_profile(p: PrinterProfile) -> dict:
+        data = p.model_dump(mode="json")
+        data["effective_min_wall_mm"] = round(p.effective_min_wall_mm, 6)
+        return data
+
     @app.get("/api/state")
     def get_state():
         policy = load_contract()
-        profile = default_printer_profile(policy)
+        default_prof = default_printer_profile(policy)
         conn = connect(db_path)
         try:
+            profiles = list_printer_profiles(conn, default_profile=default_prof)
             rows = conn.execute(
                 "SELECT manifest_json FROM part_builds ORDER BY created_at DESC, rowid DESC LIMIT 25"
             ).fetchall()
@@ -189,72 +278,300 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
             ]
             trials = [t.model_dump(mode="json") for t in list_print_trials(conn)]
             report = paired_trial_report(conn)
+            unsupported = list_unsupported_requests(conn, limit=25)
         finally:
             conn.close()
+        active_prof = next((p for p in profiles if p.id == default_prof.id), profiles[0])
         return {
-            "printer_profile": profile.model_dump(mode="json"),
+            "printer_profile": _serialize_profile(active_prof),
+            "printer_profiles": [_serialize_profile(p) for p in profiles],
             "builds": builds,
             "trials": trials,
             "trial_report": report,
+            "unsupported_requests": unsupported,
         }
 
-    @app.post("/api/plan/shim")
-    def api_plan_shim(req: CradleShimInput):
+    @app.get("/api/printer-profiles")
+    def api_list_printer_profiles():
         policy = load_contract()
-        profile = default_printer_profile(policy)
-        plan = plan_cradle_shim(req, profile, policy)
+        default_prof = default_printer_profile(policy)
+        conn = connect(db_path)
+        try:
+            profiles = list_printer_profiles(conn, default_profile=default_prof)
+        finally:
+            conn.close()
+        return {"printer_profiles": [_serialize_profile(p) for p in profiles]}
+
+    @app.post("/api/printer-profiles")
+    def api_upsert_printer_profile(req: PrinterProfileRequest):
+        clean_id = req.id.strip().lower()
+        if PROFILE_ID_RE.fullmatch(clean_id) is None:
+            raise HTTPException(
+                status_code=400,
+                detail="Profile id must match ^[a-z0-9][a-z0-9_-]{1,47}$.",
+            )
+        try:
+            profile = PrinterProfile(
+                id=clean_id,
+                name=req.name.strip(),
+                nozzle_diameter_mm=req.nozzle_diameter_mm,
+                min_wall_perimeters=req.min_wall_perimeters,
+                min_wall_mm=req.min_wall_mm,
+                u_print_mm=req.u_print_mm,
+                material=req.material.strip(),
+                slicer_profile=req.slicer_profile.strip(),
+                layer_height_mm=req.layer_height_mm,
+            )
+        except ValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        conn = connect(db_path)
+        try:
+            upsert_printer_profile(conn, profile)
+        finally:
+            conn.close()
+        return JSONResponse(_serialize_profile(profile))
+
+    @app.post("/api/route")
+    def api_route_request(req: RouteWebRequest):
+        policy = load_contract()
+        part_req = PartRequest(
+            description=req.description.strip(),
+            part_type=req.part_type.strip() if req.part_type else None,
+            measurements=dict(req.measurements),
+            charging_required=req.charging_required,
+        )
+        decision = route_request(part_req, policy)
+        logged_id: str | None = None
+        if decision.should_log_unsupported:
+            conn = connect(db_path)
+            try:
+                logged_id = log_unsupported_request(
+                    conn,
+                    part_type=part_req.part_type,
+                    description=part_req.description or "(no description)",
+                    measurements=part_req.measurements,
+                    reason=decision.reason,
+                )
+            finally:
+                conn.close()
+        return JSONResponse(
+            {
+                "route_decision": decision.model_dump(mode="json"),
+                "unsupported_request_id": logged_id,
+            }
+        )
+
+    @app.post("/api/intake")
+    def api_photo_intake(req: IntakeWebRequest):
+        policy = load_contract()
+        source_kind = "USER_MEASUREMENT"
+        read_label = "workbench_intake"
+
+        if req.replay_extract is not None:
+            extract = req.replay_extract
+            source_kind = "PHOTO_REPLAY"
+            read_label = "replay_fixture"
+        elif req.use_sample_replay:
+            if not SAMPLE_PHOTO_REPLAY_PATH.is_file():
+                raise HTTPException(status_code=404, detail="Sample photo replay fixture not found.")
+            raw = json.loads(SAMPLE_PHOTO_REPLAY_PATH.read_text(encoding="utf-8"))
+            extract = PhotoIntakeExtract.model_validate(raw)
+            source_kind = "PHOTO_REPLAY"
+            read_label = "sample_photo_replay"
+        elif req.image_base64 is not None:
+            raw_b64 = req.image_base64.strip()
+            if "," in raw_b64 and raw_b64.startswith("data:"):
+                raw_b64 = raw_b64.split(",", 1)[1]
+            if len(raw_b64) > MAX_BASE64_CHARS:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"Uploaded image exceeds {MAX_PHOTO_UPLOAD_BYTES}-byte limit.",
+                )
+            try:
+                img_bytes = base64.b64decode(raw_b64, validate=True)
+            except (binascii.Error, ValueError) as exc:
+                raise HTTPException(status_code=400, detail="Invalid base64 image payload.") from exc
+            mime = req.image_mime_type or ""
+            try:
+                extract = extract_from_photo_bytes(
+                    img_bytes,
+                    mime,
+                    prompt=(
+                        f"Extract visible ruler-backed part dimensions and list obscured mating features. "
+                        f"User description: {req.description.strip() or 'unspecified'}"
+                    ),
+                )
+            except PhotoUploadError as exc:
+                raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+            except (ValueError, RuntimeError) as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            source_kind = "PHOTO_INTAKE"
+            read_label = "gemini_photo_intake"
+        else:
+            extract = PhotoIntakeExtract(
+                part_type=req.part_type.strip() if req.part_type else None,
+                description=req.description.strip(),
+                charging_required=req.charging_required,
+            )
+
+        # Allow explicit UI metadata overrides without inventing dimensions
+        if req.description.strip() and not extract.description.strip():
+            extract = extract.model_copy(update={"description": req.description.strip()})
+        if req.part_type and req.part_type.strip():
+            extract = extract.model_copy(update={"part_type": req.part_type.strip()})
+        if req.charging_required and not extract.charging_required:
+            extract = extract.model_copy(update={"charging_required": True})
+
+        gated = gate_intake_extract(extract, policy)
+        merged = dict(gated.accepted_measurements)
+        merged_u = dict(gated.accepted_uncertainties_mm)
+        clean_answers: dict[str, float] = {}
+        for k, v in req.followup_answers.items():
+            key = k.strip()
+            if not key or v <= 0:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Follow-up measurement '{k}' must be a positive number in mm.",
+                )
+            clean_answers[key] = float(v)
+            merged[key] = float(v)
+            merged_u.setdefault(key, 0.2)
+
+        evidence_ids: list[str] = []
+        unsupported_id: str | None = None
+        conn = connect(db_path)
+        try:
+            for k, val_mm in gated.accepted_measurements.items():
+                eid = record_measurement_evidence(
+                    conn,
+                    predicate=k,
+                    dependencies={"template_hint": extract.part_type or "unspecified"},
+                    value_mm=val_mm,
+                    uncertainty_mm=gated.accepted_uncertainties_mm.get(k),
+                    source=source_kind,
+                    read_label=read_label,
+                )
+                evidence_ids.append(eid)
+            for k, val_mm in clean_answers.items():
+                eid = record_measurement_evidence(
+                    conn,
+                    predicate=k,
+                    dependencies={"template_hint": extract.part_type or "unspecified"},
+                    value_mm=val_mm,
+                    uncertainty_mm=merged_u.get(k),
+                    source="USER_MEASUREMENT",
+                    read_label="workbench_followup",
+                )
+                evidence_ids.append(eid)
+
+            merged_req = PartRequest(
+                description=extract.description,
+                part_type=extract.part_type,
+                measurements=merged,
+                uncertainties_mm=merged_u,
+                charging_required=extract.charging_required,
+                evidence_ids=evidence_ids,
+            )
+            decision = route_request(merged_req, policy)
+            if decision.should_log_unsupported:
+                unsupported_id = log_unsupported_request(
+                    conn,
+                    part_type=merged_req.part_type,
+                    description=merged_req.description or "(no description)",
+                    measurements=merged_req.measurements,
+                    reason=decision.reason,
+                )
+        finally:
+            conn.close()
+
+        return JSONResponse(
+            {
+                "part_type": extract.part_type,
+                "description": extract.description,
+                "charging_required": extract.charging_required,
+                "accepted_from_photo": gated.accepted_measurements,
+                "accepted_uncertainties_mm": gated.accepted_uncertainties_mm,
+                "rejected_from_photo": [r.model_dump(mode="json") for r in gated.rejected_candidates],
+                "user_followup_answers": clean_answers,
+                "merged_measurements": merged,
+                "merged_uncertainties_mm": merged_u,
+                "evidence_ids": evidence_ids,
+                "route_decision": decision.model_dump(mode="json"),
+                "unsupported_request_id": unsupported_id,
+                "notes": extract.notes,
+            }
+        )
+
+    @app.post("/api/plan/shim")
+    def api_plan_shim(req: ShimPlanRequest):
+        policy = load_contract()
+        conn = connect(db_path)
+        try:
+            profile = _resolve_profile(conn, policy, req.printer_profile_id)
+        finally:
+            conn.close()
+        inputs = CradleShimInput.model_validate(req.model_dump(exclude={"printer_profile_id"}))
+        plan = plan_cradle_shim(inputs, profile, policy)
         return JSONResponse(plan.model_dump(mode="json"))
 
     @app.post("/api/build/shim")
     def api_build_shim(req: ShimBuildRequest):
         policy = load_contract()
-        profile = default_printer_profile(policy)
-        out_dir = builds_dir / f"run_{uuid.uuid4().hex[:10]}"
-        inputs = CradleShimInput.model_validate(req.model_dump(exclude={"coupons_only"}))
-        try:
-            manifest = build_cradle_shim_bundle(
-                inputs,
-                profile,
-                policy,
-                out_dir,
-                coupons_only=req.coupons_only,
-            )
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-
         conn = connect(db_path)
         try:
+            profile = _resolve_profile(conn, policy, req.printer_profile_id)
+            out_dir = builds_dir / f"run_{uuid.uuid4().hex[:10]}"
+            inputs = CradleShimInput.model_validate(
+                req.model_dump(exclude={"coupons_only", "printer_profile_id"})
+            )
+            try:
+                manifest = build_cradle_shim_bundle(
+                    inputs,
+                    profile,
+                    policy,
+                    out_dir,
+                    coupons_only=req.coupons_only,
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
             save_part_build(conn, manifest)
         finally:
             conn.close()
         return JSONResponse(_serialize_build_for_ui(manifest, resolved_dir))
 
     @app.post("/api/plan/knob")
-    def api_plan_knob(req: DShaftKnobInput):
+    def api_plan_knob(req: KnobPlanRequest):
         policy = load_contract()
-        profile = default_printer_profile(policy)
-        plan = plan_d_shaft_knob(req, profile, policy)
+        conn = connect(db_path)
+        try:
+            profile = _resolve_profile(conn, policy, req.printer_profile_id)
+        finally:
+            conn.close()
+        inputs = DShaftKnobInput.model_validate(req.model_dump(exclude={"printer_profile_id"}))
+        plan = plan_d_shaft_knob(inputs, profile, policy)
         return JSONResponse(plan.model_dump(mode="json"))
 
     @app.post("/api/build/knob")
     def api_build_knob(req: KnobBuildRequest):
         policy = load_contract()
-        profile = default_printer_profile(policy)
-        out_dir = builds_dir / f"run_{uuid.uuid4().hex[:10]}"
-        inputs = DShaftKnobInput.model_validate(req.model_dump(exclude={"coupons_only"}))
-        try:
-            manifest = build_d_shaft_knob_bundle(
-                inputs,
-                profile,
-                policy,
-                out_dir,
-                coupons_only=req.coupons_only,
-            )
-        except (ValueError, RuntimeError) as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-
         conn = connect(db_path)
         try:
+            profile = _resolve_profile(conn, policy, req.printer_profile_id)
+            out_dir = builds_dir / f"run_{uuid.uuid4().hex[:10]}"
+            inputs = DShaftKnobInput.model_validate(
+                req.model_dump(exclude={"coupons_only", "printer_profile_id"})
+            )
+            try:
+                manifest = build_d_shaft_knob_bundle(
+                    inputs,
+                    profile,
+                    policy,
+                    out_dir,
+                    coupons_only=req.coupons_only,
+                )
+            except (ValueError, RuntimeError) as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
             save_part_build(conn, manifest)
         finally:
             conn.close()
@@ -263,7 +580,6 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
     @app.post("/api/trials")
     def api_record_trial(req: TrialCreateRequest):
         policy = load_contract()
-        profile = default_printer_profile(policy)
         verdict = req.verdict or derive_trial_verdict(
             seats_fully=req.seats_fully,
             play_removed=req.play_removed,
@@ -272,6 +588,12 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
         conn = connect(db_path)
         try:
             source_manifest = get_part_build(conn, req.part_build_id)
+            profile = _resolve_profile(
+                conn,
+                policy,
+                req.printer_profile_id
+                or (source_manifest.printer_profile.id if source_manifest is not None else None),
+            )
             orientation = req.print_orientation or (
                 source_manifest.intended_print_orientation
                 if source_manifest is not None

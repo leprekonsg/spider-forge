@@ -17,10 +17,13 @@ def test_web_workbench_end_to_end_shim_and_knob_loops(tmp_path: Path):
     app = create_app(data_dir=tmp_path / "wb")
     client = TestClient(app)
 
-    # Static assets served cleanly
+    # Static assets served cleanly (including allowlisted offline fonts)
     assert client.get("/").status_code == 200
     assert client.get("/static/app.js").status_code == 200
     assert client.get("/static/style.css").status_code == 200
+    r_font = client.get("/static/fonts/ibm-plex-sans-400.woff2")
+    assert r_font.status_code == 200 and len(r_font.content) > 1000
+    assert client.get("/static/fonts/not-a-font.txt").status_code == 404
 
     # Initial state
     st = client.get("/api/state")
@@ -155,3 +158,135 @@ def test_batch_intake_cli_replay_saves_and_scores_cleanly(tmp_path: Path, capsys
     summary = json.loads(capsys.readouterr().out)
     assert summary["unsupported_dimension_acceptance_rate"] == 0.0
     assert summary["route_accuracy"] == 1.0
+
+
+def test_web_intake_routes_all_four_outcomes_and_enforces_upload_safety(tmp_path: Path):
+    import base64
+    from spider_forge.intake import MAX_PHOTO_UPLOAD_BYTES
+
+    data_dir = tmp_path / "wb"
+    app = create_app(data_dir=data_dir)
+    client = TestClient(app)
+
+    # 1. Sample photo replay -> MISSING_EVIDENCE with persisted SQLite evidence_ids
+    r_miss = client.post("/api/intake", json={"use_sample_replay": True})
+    assert r_miss.status_code == 200
+    d_miss = r_miss.json()
+    assert d_miss["route_decision"]["outcome"] == "MISSING_EVIDENCE"
+    assert d_miss["accepted_from_photo"]["usable_opening_mm"] == 17.0
+    assert d_miss["accepted_from_photo"]["slot_width_mm"] == 78.0
+    assert len(d_miss["evidence_ids"]) == 2
+    assert set(d_miss["route_decision"]["missing_keys"]) == {"device_thickness_mm", "insertion_depth_mm"}
+
+    # 2. Sample replay + follow-up answers -> TEMPLATE_MATCH + propagate evidence_ids into build
+    r_match = client.post(
+        "/api/intake",
+        json={
+            "use_sample_replay": True,
+            "followup_answers": {"device_thickness_mm": 11.4, "insertion_depth_mm": 28.0},
+        },
+    )
+    assert r_match.status_code == 200
+    d_match = r_match.json()
+    assert d_match["route_decision"]["outcome"] == "TEMPLATE_MATCH"
+    assert len(d_match["evidence_ids"]) == 4
+
+    r_build = client.post(
+        "/api/build/shim",
+        json={
+            "usable_opening_mm": 17.0,
+            "device_thickness_mm": 11.4,
+            "slot_width_mm": 78.0,
+            "insertion_depth_mm": 28.0,
+            "coupons_only": True,
+            "evidence_ids": d_match["evidence_ids"],
+        },
+    )
+    assert r_build.status_code == 200
+    assert r_build.json()["evidence_ids"] == d_match["evidence_ids"]
+
+    # 3. OUT_OF_SCOPE refused and NOT logged to unsupported_requests
+    r_oos = client.post("/api/intake", json={"description": "3D printed replacement spur gear"})
+    assert r_oos.status_code == 200
+    assert r_oos.json()["route_decision"]["outcome"] == "OUT_OF_SCOPE"
+    assert r_oos.json()["unsupported_request_id"] is None
+
+    # 4. UNSUPPORTED_GEOMETRY logged to SQLite and surfaced via /api/state
+    r_unsup = client.post("/api/intake", json={"description": "custom hexagonal router dust shoe"})
+    assert r_unsup.status_code == 200
+    assert r_unsup.json()["route_decision"]["outcome"] == "UNSUPPORTED_GEOMETRY"
+    assert r_unsup.json()["unsupported_request_id"] is not None
+
+    st = client.get("/api/state").json()
+    assert any("dust shoe" in u["description"] for u in st["unsupported_requests"])
+
+    # 5. Upload safety: disallowed MIME (415), spoofed magic bytes (415), invalid base64 (400), oversized (413)
+    bad_html = base64.b64encode(b"<html><body>bad</body></html>").decode("ascii")
+    assert client.post("/api/intake", json={"image_base64": bad_html, "image_mime_type": "text/html"}).status_code == 415
+    assert client.post("/api/intake", json={"image_base64": bad_html, "image_mime_type": "image/png"}).status_code == 415
+    assert client.post("/api/intake", json={"image_base64": "!!!not-base64!!!", "image_mime_type": "image/jpeg"}).status_code == 400
+    oversized_b64 = "A" * (((MAX_PHOTO_UPLOAD_BYTES + 1024) * 4) // 3)
+    assert client.post("/api/intake", json={"image_base64": oversized_b64, "image_mime_type": "image/jpeg"}).status_code == 413
+
+    # Uploads must stay strictly in memory (no uploaded image files on disk)
+    assert list(data_dir.rglob("*.jpg")) == []
+    assert list(data_dir.rglob("*.png")) == []
+
+
+def test_web_printer_profiles_persist_and_affect_planning_and_builds(tmp_path: Path):
+    app = create_app(data_dir=tmp_path / "wb")
+    client = TestClient(app)
+
+    # Reject invalid profile ID slug
+    r_bad = client.post(
+        "/api/printer-profiles",
+        json={"id": "../bad", "name": "Bad", "nozzle_diameter_mm": 0.6},
+    )
+    assert r_bad.status_code == 400
+
+    # Create custom 0.6 mm PETG profile (3 perimeters * 0.6 mm = 1.8 mm effective min wall)
+    r_prof = client.post(
+        "/api/printer-profiles",
+        json={
+            "id": "fdm_06_petg",
+            "name": "0.6 mm PETG Draft",
+            "nozzle_diameter_mm": 0.6,
+            "min_wall_perimeters": 3,
+            "min_wall_mm": 1.2,
+            "u_print_mm": 0.35,
+            "material": "PETG",
+            "slicer_profile": "0.30mm_draft",
+            "layer_height_mm": 0.3,
+        },
+    )
+    assert r_prof.status_code == 200
+    prof = r_prof.json()
+    assert prof["effective_min_wall_mm"] == 1.8
+
+    # Plan under default profile vs 0.6 mm PETG profile: wider u_print shrinks worst-case C_min
+    base_req = {
+        "usable_opening_mm": 17.0,
+        "opening_u_mm": 0.5,
+        "device_thickness_mm": 11.4,
+        "device_u_mm": 0.3,
+        "slot_width_mm": 78.0,
+        "slot_width_u_mm": 0.5,
+        "insertion_depth_mm": 28.0,
+        "insertion_depth_u_mm": 0.5,
+    }
+    p_def = client.post("/api/plan/shim", json=base_req).json()
+    p_petg = client.post("/api/plan/shim", json={**base_req, "printer_profile_id": "fdm_06_petg"}).json()
+    assert p_petg["remaining_clearance_min_mm"] < p_def["remaining_clearance_min_mm"]
+    assert p_petg["shim_width_mm"] < p_def["shim_width_mm"]
+
+    # Unknown profile ID returns 404
+    assert client.post("/api/plan/shim", json={**base_req, "printer_profile_id": "missing_prof"}).status_code == 404
+
+    # Build under custom profile preserves profile in manifest
+    r_build = client.post(
+        "/api/build/shim",
+        json={**base_req, "coupons_only": True, "printer_profile_id": "fdm_06_petg"},
+    )
+    assert r_build.status_code == 200
+    assert r_build.json()["printer_profile"]["id"] == "fdm_06_petg"
+    assert r_build.json()["printer_profile"]["material"] == "PETG"

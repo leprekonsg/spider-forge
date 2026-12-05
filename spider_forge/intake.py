@@ -230,6 +230,18 @@ def gate_intake_extract(
     )
 
 
+ALLOWED_IMAGE_MIMES: frozenset[str] = frozenset({"image/jpeg", "image/png", "image/webp"})
+MAX_PHOTO_UPLOAD_BYTES: int = 5 * 1024 * 1024
+
+
+class PhotoUploadError(ValueError):
+    """Raised when an uploaded image fails server-side MIME, signature, or size checks."""
+
+    def __init__(self, message: str, *, status_code: int = 400):
+        super().__init__(message)
+        self.status_code = status_code
+
+
 def _mime_for_image(path: Path) -> str:
     ext = path.suffix.lower()
     if ext in (".jpg", ".jpeg"):
@@ -238,7 +250,106 @@ def _mime_for_image(path: Path) -> str:
         return "image/png"
     if ext == ".webp":
         return "image/webp"
-    raise ValueError(f"Unsupported image extension '{ext}' (allowed: .jpg, .jpeg, .png, .webp)")
+    raise PhotoUploadError(
+        f"Unsupported image extension '{ext}' (allowed: .jpg, .jpeg, .png, .webp)",
+        status_code=415,
+    )
+
+
+def validate_photo_bytes(
+    data: bytes,
+    mime_type: str,
+    *,
+    max_image_bytes: int = MAX_PHOTO_UPLOAD_BYTES,
+) -> str:
+    """Validate uploaded photo bytes strictly in memory (size, MIME allowlist, magic bytes)."""
+    norm_mime = mime_type.split(";", 1)[0].strip().lower()
+    if norm_mime not in ALLOWED_IMAGE_MIMES:
+        raise PhotoUploadError(
+            f"Unsupported image MIME type '{mime_type}' (allowed: image/jpeg, image/png, image/webp).",
+            status_code=415,
+        )
+    if not data:
+        raise PhotoUploadError("Uploaded image is empty.", status_code=400)
+    if len(data) > max_image_bytes:
+        raise PhotoUploadError(
+            f"Image is {len(data)} bytes (exceeds {max_image_bytes}-byte limit).",
+            status_code=413,
+        )
+    if norm_mime == "image/jpeg" and not data.startswith(b"\xff\xd8\xff"):
+        raise PhotoUploadError(
+            "Image bytes do not match JPEG file signature.",
+            status_code=415,
+        )
+    if norm_mime == "image/png" and not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise PhotoUploadError(
+            "Image bytes do not match PNG file signature.",
+            status_code=415,
+        )
+    if norm_mime == "image/webp" and not (
+        len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+    ):
+        raise PhotoUploadError(
+            "Image bytes do not match WebP file signature.",
+            status_code=415,
+        )
+    return norm_mime
+
+
+def extract_from_photo_bytes(
+    data: bytes,
+    mime_type: str,
+    *,
+    prompt: str = "Extract visible ruler-backed part dimensions and list obscured mating features.",
+    model: str = "gemini-4-hydrogen",
+    thinking_level: str = "low",
+    max_image_bytes: int = MAX_PHOTO_UPLOAD_BYTES,
+) -> PhotoIntakeExtract:
+    """Read an in-memory image via Gemini 4 Interactions API (`google-genai`).
+
+    Enforces MIME allowlist, magic-byte signature, and byte-size cap strictly in
+    memory before encoding. Never writes uploaded bytes to disk.
+    """
+    norm_mime = validate_photo_bytes(data, mime_type, max_image_bytes=max_image_bytes)
+
+    if os.environ.get("OFFLINE_REPLAY") == "1":
+        raise RuntimeError(
+            "OFFLINE_REPLAY=1 is set; supply a replay extract instead of calling live Gemini intake."
+        )
+
+    b64 = base64.b64encode(data).decode("ascii")
+
+    try:
+        from google import genai
+    except ImportError as exc:
+        raise RuntimeError(
+            "Live photo intake requires the unified `google-genai` SDK "
+            "(install via requirements.in + hash-locked requirements.txt)."
+        ) from exc
+
+    api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+    if not api_key:
+        raise RuntimeError(
+            "Live photo intake requires GEMINI_API_KEY (or use the built-in offline replay fixture)."
+        )
+    client = genai.Client(api_key=api_key)
+
+    interaction = client.interactions.create(
+        model=model,
+        system_instruction=INTAKE_SYSTEM_INSTRUCTION,
+        input=[
+            {"type": "text", "text": prompt},
+            {"type": "image", "mime_type": norm_mime, "data": b64},
+        ],
+        store=True,
+        generation_config={"thinking_level": thinking_level.lower()},
+        response_format={
+            "type": "text",
+            "mime_type": "application/json",
+            "schema": PhotoIntakeExtract.model_json_schema(),
+        },
+    )
+    return PhotoIntakeExtract.model_validate_json(interaction.output_text)
 
 
 def extract_from_photo(
@@ -248,7 +359,7 @@ def extract_from_photo(
     model: str = "gemini-4-hydrogen",
     thinking_level: str = "low",
     replay_path: str | Path | None = None,
-    max_image_bytes: int = 5 * 1024 * 1024,
+    max_image_bytes: int = MAX_PHOTO_UPLOAD_BYTES,
 ) -> PhotoIntakeExtract:
     """Read a part photo via replay fixture or Gemini 4 Interactions API (`google-genai`).
 
@@ -269,37 +380,12 @@ def extract_from_photo(
 
     img = Path(image_path)
     data = img.read_bytes()
-    if len(data) > max_image_bytes:
-        raise ValueError(
-            f"Image '{img.name}' is {len(data)} bytes (exceeds {max_image_bytes}-byte limit)."
-        )
     mime = _mime_for_image(img)
-    b64 = base64.b64encode(data).decode("ascii")
-
-    try:
-        from google import genai
-    except ImportError as exc:
-        raise RuntimeError(
-            "Live photo intake requires the unified `google-genai` SDK "
-            "(install via requirements.in + hash-locked requirements.txt)."
-        ) from exc
-
-    api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
-    client = genai.Client(api_key=api_key) if api_key else genai.Client()
-
-    interaction = client.interactions.create(
+    return extract_from_photo_bytes(
+        data,
+        mime,
+        prompt=prompt,
         model=model,
-        system_instruction=INTAKE_SYSTEM_INSTRUCTION,
-        input=[
-            {"type": "text", "text": prompt},
-            {"type": "image", "mime_type": mime, "data": b64},
-        ],
-        store=True,
-        generation_config={"thinking_level": thinking_level.lower()},
-        response_format={
-            "type": "text",
-            "mime_type": "application/json",
-            "schema": PhotoIntakeExtract.model_json_schema(),
-        },
+        thinking_level=thinking_level,
+        max_image_bytes=max_image_bytes,
     )
-    return PhotoIntakeExtract.model_validate_json(interaction.output_text)

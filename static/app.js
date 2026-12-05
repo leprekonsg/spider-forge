@@ -9,9 +9,16 @@ const FONT_MONO = '"IBM Plex Mono", Consolas, monospace';
 const state = {
   view: "workbench",
   template: "cradle_shim",
+  inputMode: "manual",
+  printerProfiles: [],
+  activePrinterProfileId: null,
   builds: [],
   trials: [],
+  unsupportedRequests: [],
   report: null,
+  pendingEvidenceIds: [],
+  pendingMissingKeys: [],
+  lastIntake: null,
   activePlan: null,
   activeBuild: null,
   activeArtifactLabel: null,
@@ -1164,6 +1171,331 @@ function renderHistoryView() {
       )
     );
   }
+
+  const unsupList = document.getElementById("unsupported-list");
+  if (unsupList) {
+    if (!state.unsupportedRequests.length) {
+      unsupList.replaceChildren(
+        el("p", {
+          className: "helper-text",
+          text: "No unsupported geometry requests logged yet. Out-of-template rigid parts routed via Photo Intake appear here.",
+        })
+      );
+    } else {
+      unsupList.replaceChildren(
+        ...state.unsupportedRequests.map((u) =>
+          el("div", { className: "record-row" }, [
+            el("div", { className: "record-main" }, [
+              el("div", {}, [
+                el("span", { className: "badge neutral", text: u.part_type || "unspecified" }),
+                " ",
+                el("strong", { text: u.description || "(no description)" }),
+              ]),
+              el("div", { className: "record-meta", text: u.reason }),
+            ]),
+            el("span", { className: "record-meta", text: u.logged_at || "" }),
+          ])
+        )
+      );
+    }
+  }
+}
+
+function activePrinterProfile() {
+  return (
+    state.printerProfiles.find((p) => p.id === state.activePrinterProfileId) ||
+    state.printerProfiles[0] ||
+    null
+  );
+}
+
+function renderPrinterProfiles() {
+  const p = activePrinterProfile();
+  const pill = document.getElementById("printer-pill");
+  const sel = document.getElementById("profile-select");
+  const note = document.getElementById("profile-effective-note");
+  if (!p) return;
+  const effWall =
+    typeof p.effective_min_wall_mm === "number"
+      ? p.effective_min_wall_mm
+      : Math.max(2 * p.nozzle_diameter_mm, p.min_wall_perimeters * p.nozzle_diameter_mm, p.min_wall_mm);
+  pill.textContent = `${p.material} · ${p.nozzle_diameter_mm} mm nozzle · u_print ±${p.u_print_mm} mm · min wall ${effWall.toFixed(1)} mm`;
+  if (note) {
+    note.textContent = `Effective min wall: ${effWall.toFixed(2)} mm (${p.slicer_profile})`;
+  }
+  if (sel) {
+    sel.replaceChildren(
+      ...state.printerProfiles.map((prof) =>
+        el("option", {
+          value: prof.id,
+          text: `${prof.name} (${prof.material}, ${prof.nozzle_diameter_mm} mm, ±${prof.u_print_mm} mm)`,
+        })
+      )
+    );
+    sel.value = p.id;
+  }
+}
+
+function setInputMode(mode) {
+  state.inputMode = mode === "intake" ? "intake" : "manual";
+  const isIntake = state.inputMode === "intake";
+  document.getElementById("mode-manual").classList.toggle("active", !isIntake);
+  document.getElementById("mode-manual").setAttribute("aria-selected", String(!isIntake));
+  document.getElementById("mode-intake").classList.toggle("active", isIntake);
+  document.getElementById("mode-intake").setAttribute("aria-selected", String(isIntake));
+  document.getElementById("panel-intake").classList.toggle("hidden", !isIntake);
+  document.getElementById("form-shim").classList.toggle("hidden", isIntake || state.template !== "cradle_shim");
+  document.getElementById("form-knob").classList.toggle("hidden", isIntake || state.template !== "d_shaft_knob");
+}
+
+function renderEvidenceBanner() {
+  const box = document.getElementById("evidence-banner");
+  if (!box) return;
+  const hasEvidence = state.pendingEvidenceIds.length > 0;
+  const hasMissing = state.pendingMissingKeys.length > 0;
+  if (!hasEvidence && !hasMissing) {
+    box.classList.add("hidden");
+    box.replaceChildren();
+    return;
+  }
+  box.classList.remove("hidden");
+  box.classList.toggle("warn", hasMissing);
+  const topRow = el("div", { className: "evidence-banner-row" }, [
+    el("strong", {
+      text: hasMissing
+        ? `Photo evidence (${state.pendingEvidenceIds.length}) — measure highlighted missing fields`
+        : `Photo evidence attached (${state.pendingEvidenceIds.length} verified readings)`,
+    }),
+    el("button", {
+      type: "button",
+      className: "btn tiny",
+      text: "Clear",
+      onClick: () => {
+        state.pendingEvidenceIds = [];
+        state.pendingMissingKeys = [];
+        clearMissingInputHighlights();
+        renderEvidenceBanner();
+      },
+    }),
+  ]);
+  const children = [topRow];
+  if (hasMissing) {
+    children.push(
+      el("div", {
+        text: `Missing: ${state.pendingMissingKeys.join(", ")}`,
+      })
+    );
+  }
+  box.replaceChildren(...children);
+}
+
+function clearMissingInputHighlights() {
+  for (const node of document.querySelectorAll(".input-missing")) {
+    node.classList.remove("input-missing");
+  }
+}
+
+const INTAKE_KEY_TO_INPUT = {
+  cradle_shim: {
+    usable_opening_mm: ["usable_opening_mm", "opening_u_mm"],
+    device_thickness_mm: ["device_thickness_mm", "device_u_mm"],
+    slot_width_mm: ["slot_width_mm", "slot_width_u_mm"],
+    insertion_depth_mm: ["insertion_depth_mm", "insertion_depth_u_mm"],
+    bottom_cable_cutout_width_mm: ["bottom_cable_cutout_width_mm", null],
+  },
+  d_shaft_knob: {
+    shaft_diameter_mm: ["shaft_diameter_mm", "shaft_diameter_u_mm"],
+    shaft_flat_thickness_mm: ["shaft_flat_thickness_mm", "shaft_flat_u_mm"],
+    shaft_length_mm: ["shaft_length_mm", "shaft_length_u_mm"],
+    knob_outer_diameter_mm: ["knob_outer_diameter_mm", null],
+    knob_height_mm: ["knob_height_mm", null],
+  },
+};
+
+function applyIntakeToInputs(result) {
+  const decision = result.route_decision || {};
+  const tpl = decision.template_name;
+  if (tpl !== "cradle_shim" && tpl !== "d_shaft_knob") {
+    setBanner("warn", "No verified template matched this intake result.");
+    return;
+  }
+  setTemplate(tpl);
+  setInputMode("manual");
+  clearMissingInputHighlights();
+
+  const form = document.getElementById(tpl === "cradle_shim" ? "form-shim" : "form-knob");
+  const mapping = INTAKE_KEY_TO_INPUT[tpl] || {};
+  const accepted = result.merged_measurements || result.accepted_from_photo || {};
+  const uncertainties = result.merged_uncertainties_mm || result.accepted_uncertainties_mm || {};
+
+  for (const [key, val] of Object.entries(accepted)) {
+    const pair = mapping[key];
+    if (!pair) continue;
+    const [valField, uField] = pair;
+    if (form.elements[valField]) {
+      form.elements[valField].value = String(val);
+    }
+    if (uField && form.elements[uField] && uncertainties[key] !== undefined) {
+      form.elements[uField].value = String(uncertainties[key]);
+    }
+  }
+
+  const missingKeys = decision.missing_keys || [];
+  let firstMissingEl = null;
+  for (const key of missingKeys) {
+    const pair = mapping[key];
+    if (!pair) continue;
+    const fieldEl = form.elements[pair[0]];
+    if (fieldEl) {
+      fieldEl.classList.add("input-missing");
+      if (!firstMissingEl) firstMissingEl = fieldEl;
+    }
+  }
+
+  state.pendingEvidenceIds = Array.isArray(result.evidence_ids) ? [...result.evidence_ids] : [];
+  state.pendingMissingKeys = [...missingKeys];
+  renderEvidenceBanner();
+
+  state.stlLoadSeq += 1;
+  state.activeBuild = null;
+  state.activeArtifactLabel = null;
+  state.mesh = null;
+  renderStl();
+  runPlan(tpl).catch((err) => setBanner("err", err.message));
+
+  if (firstMissingEl) {
+    firstMissingEl.focus();
+    setBanner("warn", `Applied photo measurements. Measure highlighted missing fields: ${missingKeys.join(", ")}.`);
+  } else {
+    setBanner("ok", "Applied verified photo measurements with attached evidence provenance.");
+  }
+}
+
+function routeOutcomeBadgeClass(outcome) {
+  if (outcome === "TEMPLATE_MATCH") return "badge ok";
+  if (outcome === "MISSING_EVIDENCE") return "badge warn";
+  if (outcome === "OUT_OF_SCOPE") return "badge err";
+  return "badge neutral";
+}
+
+function renderIntakeResult(result) {
+  const box = document.getElementById("intake-result");
+  state.lastIntake = result;
+  if (!result) {
+    box.classList.add("hidden");
+    box.replaceChildren();
+    return;
+  }
+  box.classList.remove("hidden");
+  const decision = result.route_decision || {};
+  const outcome = decision.outcome || "UNSUPPORTED_GEOMETRY";
+  const nodes = [
+    el("div", { className: "intake-result-head" }, [
+      el("span", { className: routeOutcomeBadgeClass(outcome), text: outcome.replace(/_/g, " ") }),
+      decision.template_name
+        ? el("span", { className: "metric-chip", text: humanTemplateName(decision.template_name) })
+        : null,
+    ]),
+    el("div", { text: decision.reason || "" }),
+  ];
+
+  const acceptedEntries = Object.entries(result.accepted_from_photo || {});
+  if (acceptedEntries.length > 0) {
+    nodes.push(el("div", { className: "intake-subhead", text: `Accepted from photo (${acceptedEntries.length})` }));
+    nodes.push(
+      el(
+        "ul",
+        { className: "intake-list" },
+        acceptedEntries.map(([k, v]) => {
+          const u = (result.accepted_uncertainties_mm || {})[k];
+          return el("li", { text: `${k}: ${Number(v).toFixed(2)} mm${u ? ` (±${Number(u).toFixed(2)})` : ""}` });
+        })
+      )
+    );
+  }
+
+  const rejected = result.rejected_from_photo || [];
+  if (rejected.length > 0) {
+    nodes.push(el("div", { className: "intake-subhead", text: `Refused / abstained (${rejected.length})` }));
+    nodes.push(
+      el(
+        "ul",
+        { className: "intake-list" },
+        rejected.map((r) => el("li", { text: `${r.key || "(empty)"} — ${r.reason}` }))
+      )
+    );
+  }
+
+  const questions = decision.questions || [];
+  if (questions.length > 0) {
+    nodes.push(el("div", { className: "intake-subhead", text: "Required bench measurements" }));
+    nodes.push(
+      el(
+        "ul",
+        { className: "intake-list" },
+        questions.map((q) => el("li", { text: `${q.key}: ${q.text}` }))
+      )
+    );
+  }
+
+  if (decision.template_name === "cradle_shim" || decision.template_name === "d_shaft_knob") {
+    nodes.push(
+      el("button", {
+        id: "btn-apply-intake",
+        type: "button",
+        className: "btn ink full",
+        text: "Apply to Caliper Inputs",
+        onClick: () => applyIntakeToInputs(result),
+      })
+    );
+  }
+
+  box.replaceChildren(...nodes);
+}
+
+function readFileAsBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const raw = String(reader.result || "");
+      const idx = raw.indexOf(",");
+      resolve(idx >= 0 ? raw.slice(idx + 1) : raw);
+    };
+    reader.onerror = () => reject(new Error("Failed to read selected photo."));
+    reader.readAsDataURL(file);
+  });
+}
+
+async function runPhotoIntake({ useSampleReplay = false } = {}) {
+  const form = document.getElementById("form-intake");
+  const desc = form.elements["description"].value.trim();
+  const fileInput = form.elements["photo"];
+  const file = fileInput && fileInput.files && fileInput.files[0] ? fileInput.files[0] : null;
+  const payload = {
+    description: desc,
+    use_sample_replay: Boolean(useSampleReplay),
+  };
+  if (!useSampleReplay && file) {
+    payload.image_base64 = await readFileAsBase64(file);
+    payload.image_mime_type = file.type || "application/octet-stream";
+  }
+  setBanner("warn", useSampleReplay ? "Running offline photo intake replay..." : "Inspecting input through evidence gate & router...");
+  const result = await apiJson("/api/intake", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+  renderIntakeResult(result);
+  const outcome = (result.route_decision && result.route_decision.outcome) || "UNSUPPORTED_GEOMETRY";
+  setBanner(
+    outcome === "TEMPLATE_MATCH" ? "ok" : outcome === "OUT_OF_SCOPE" ? "err" : "warn",
+    `Intake routed: ${outcome.replace(/_/g, " ")}.`
+  );
+  if (result.unsupported_request_id) {
+    const st = await apiJson("/api/state");
+    state.unsupportedRequests = st.unsupported_requests || [];
+    renderHistoryView();
+  }
+  return result;
 }
 
 function setView(viewName) {
@@ -1177,12 +1509,13 @@ function setView(viewName) {
 function setTemplate(tpl) {
   state.template = tpl;
   const isShim = tpl === "cradle_shim";
+  const isIntake = state.inputMode === "intake";
   document.getElementById("tab-shim").classList.toggle("active", isShim);
   document.getElementById("tab-shim").setAttribute("aria-selected", String(isShim));
   document.getElementById("tab-knob").classList.toggle("active", !isShim);
   document.getElementById("tab-knob").setAttribute("aria-selected", String(!isShim));
-  document.getElementById("form-shim").classList.toggle("hidden", !isShim);
-  document.getElementById("form-knob").classList.toggle("hidden", isShim);
+  document.getElementById("form-shim").classList.toggle("hidden", isIntake || !isShim);
+  document.getElementById("form-knob").classList.toggle("hidden", isIntake || isShim);
   document.getElementById("sign-rule-box").textContent = isShim
     ? "Remaining clearance C = gap − shim thickness. Thicker shim tightens fit."
     : "Bore clearance C = printed bore − shaft diameter. Larger bore loosens fit.";
@@ -1214,6 +1547,12 @@ function shimPayload(includeCouponsOnly) {
   if (includeCouponsOnly) fields.push("coupons_only");
   const p = readFormNumbers(form, fields);
   p.charging_required = Boolean(p.bottom_cable_cutout_width_mm);
+  if (state.activePrinterProfileId) {
+    p.printer_profile_id = state.activePrinterProfileId;
+  }
+  if (includeCouponsOnly && state.pendingEvidenceIds.length > 0) {
+    p.evidence_ids = [...state.pendingEvidenceIds];
+  }
   return p;
 }
 
@@ -1225,7 +1564,14 @@ function knobPayload(includeCouponsOnly) {
     "target_bore_clearance_mm",
   ];
   if (includeCouponsOnly) fields.push("coupons_only");
-  return readFormNumbers(form, fields);
+  const p = readFormNumbers(form, fields);
+  if (state.activePrinterProfileId) {
+    p.printer_profile_id = state.activePrinterProfileId;
+  }
+  if (includeCouponsOnly && state.pendingEvidenceIds.length > 0) {
+    p.evidence_ids = [...state.pendingEvidenceIds];
+  }
+  return p;
 }
 
 async function runPlan(templateName) {
@@ -1260,14 +1606,21 @@ async function handlePromote(trialId) {
 
 async function refreshState(focusBuildId = null) {
   const data = await apiJson("/api/state");
-  const p = data.printer_profile;
-  const effWall = Math.max(2 * p.nozzle_diameter_mm, p.min_wall_perimeters * p.nozzle_diameter_mm, p.min_wall_mm);
-  document.getElementById("printer-pill").textContent =
-    `${p.material} · ${p.nozzle_diameter_mm} mm nozzle · u_print ±${p.u_print_mm} mm · min wall ${effWall.toFixed(1)} mm`;
+  state.printerProfiles = data.printer_profiles && data.printer_profiles.length
+    ? data.printer_profiles
+    : [data.printer_profile];
+  if (
+    !state.activePrinterProfileId ||
+    !state.printerProfiles.some((p) => p.id === state.activePrinterProfileId)
+  ) {
+    state.activePrinterProfileId = data.printer_profile.id;
+  }
+  renderPrinterProfiles();
 
   state.builds = data.builds;
   state.trials = data.trials;
   state.report = data.trial_report;
+  state.unsupportedRequests = data.unsupported_requests || [];
 
   renderHistoryView();
   syncTrialRail();
@@ -1291,6 +1644,68 @@ function setupEvents() {
   document.getElementById("nav-workbench").addEventListener("click", () => setView("workbench"));
   document.getElementById("nav-history").addEventListener("click", () => setView("history"));
   document.getElementById("btn-back-workbench").addEventListener("click", () => setView("workbench"));
+
+  // Topbar printer profile calibration drawer
+  document.getElementById("printer-pill").addEventListener("click", () => {
+    const drawer = document.getElementById("profile-drawer");
+    const isOpen = drawer.classList.toggle("hidden") === false;
+    document.getElementById("printer-pill").setAttribute("aria-expanded", String(isOpen));
+  });
+  document.getElementById("profile-select").addEventListener("change", async (e) => {
+    state.activePrinterProfileId = e.currentTarget.value;
+    renderPrinterProfiles();
+    try {
+      await runPlan(state.template);
+      setBanner("ok", `Switched active printer profile to ${state.activePrinterProfileId}.`);
+    } catch (err) {
+      setBanner("err", err.message);
+    }
+  });
+  document.getElementById("form-profile").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const form = e.currentTarget;
+    try {
+      const payload = {
+        id: form.elements["id"].value.trim().toLowerCase(),
+        name: form.elements["name"].value.trim(),
+        material: form.elements["material"].value.trim(),
+        nozzle_diameter_mm: Number(form.elements["nozzle_diameter_mm"].value),
+        u_print_mm: Number(form.elements["u_print_mm"].value),
+        min_wall_mm: Number(form.elements["min_wall_mm"].value),
+      };
+      const saved = await apiJson("/api/printer-profiles", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      state.activePrinterProfileId = saved.id;
+      const listData = await apiJson("/api/printer-profiles");
+      state.printerProfiles = listData.printer_profiles || [saved];
+      renderPrinterProfiles();
+      await runPlan(state.template);
+      setBanner("ok", `Saved and activated printer profile ${saved.id} (effective min wall ${saved.effective_min_wall_mm.toFixed(2)} mm).`);
+    } catch (err) {
+      setBanner("err", `Profile rejected: ${err.message}`);
+    }
+  });
+
+  // Stage-1 Manual Calipers vs Photo Intake mode switcher
+  document.getElementById("mode-manual").addEventListener("click", () => setInputMode("manual"));
+  document.getElementById("mode-intake").addEventListener("click", () => setInputMode("intake"));
+  document.getElementById("btn-intake-replay").addEventListener("click", async () => {
+    try {
+      await runPhotoIntake({ useSampleReplay: true });
+    } catch (err) {
+      setBanner("err", err.message);
+    }
+  });
+  document.getElementById("form-intake").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      await runPhotoIntake({ useSampleReplay: false });
+    } catch (err) {
+      setBanner("err", err.message);
+    }
+  });
 
   // Workflow rail click jumps cleanly to the right section
   document.getElementById("step-1").addEventListener("click", () => {
@@ -1387,6 +1802,10 @@ function setupEvents() {
     try {
       setBanner("warn", "Compiling cradle_shim B-rep geometry and running cad_gate...");
       const manifest = await apiJson("/api/build/shim", { method: "POST", body: JSON.stringify(shimPayload(true)) });
+      state.pendingEvidenceIds = [];
+      state.pendingMissingKeys = [];
+      clearMissingInputHighlights();
+      renderEvidenceBanner();
       setBanner(manifest.all_gates_passed ? "ok" : "err", `Built ${manifest.build_id} (${manifest.artifacts.length} artifacts).`);
       await refreshState(manifest.build_id);
     } catch (err) {
@@ -1423,6 +1842,10 @@ function setupEvents() {
     try {
       setBanner("warn", "Compiling d_shaft_knob B-rep geometry and running cross-section bore gate...");
       const manifest = await apiJson("/api/build/knob", { method: "POST", body: JSON.stringify(knobPayload(true)) });
+      state.pendingEvidenceIds = [];
+      state.pendingMissingKeys = [];
+      clearMissingInputHighlights();
+      renderEvidenceBanner();
       setBanner(manifest.all_gates_passed ? "ok" : "err", `Built ${manifest.build_id} (${manifest.artifacts.length} artifacts).`);
       await refreshState(manifest.build_id);
     } catch (err) {

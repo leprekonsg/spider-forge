@@ -203,6 +203,76 @@ body {
   padding: 4px 10px;
   border-radius: var(--radius-control);
   white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease;
+}
+
+.printer-meta:hover,
+.printer-meta[aria-expanded="true"] {
+  background: #2f353d;
+  border-color: #6b7280;
+  color: #ffffff;
+}
+
+/* ---------- Printer Profile Calibration Drawer ---------- */
+
+.profile-drawer {
+  background: var(--paper-subtle);
+  border-bottom: 1px solid var(--rule);
+  padding: 10px 24px;
+}
+
+.profile-drawer-inner {
+  max-width: 1480px;
+  margin: 0 auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+}
+
+.profile-select-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.profile-label {
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--ink-strong);
+  white-space: nowrap;
+}
+
+#profile-select {
+  width: auto;
+  min-width: 210px;
+}
+
+.profile-create-form {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.profile-create-form input[type="text"] {
+  width: 132px;
+}
+
+.profile-create-form input[name="material"] {
+  width: 72px;
+}
+
+.profile-create-form input[type="number"] {
+  width: 68px;
+}
+
+.btn.tiny-submit {
+  padding: 5px 10px;
+  font-size: 0.78rem;
 }
 
 /* ---------- 4-Stage Workflow Rail ---------- */
@@ -399,6 +469,127 @@ body {
 }
 
 /* ---------- Inputs & Forms ---------- */
+
+.rail-inputs-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 9px;
+}
+
+.rail-inputs-head .section-heading {
+  margin-bottom: 0;
+}
+
+.mini-seg {
+  display: inline-flex;
+  gap: 2px;
+  background: var(--paper-tint);
+  padding: 2px;
+  border: 1px solid var(--rule);
+  border-radius: var(--radius-control);
+}
+
+.mini-seg-btn {
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-muted);
+  font-family: var(--sans);
+  font-size: 0.73rem;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: var(--radius-control);
+  cursor: pointer;
+}
+
+.mini-seg-btn.active {
+  background: var(--paper-sheet);
+  color: var(--ink-strong);
+  border-color: var(--rule);
+}
+
+.evidence-banner {
+  margin-bottom: 8px;
+  padding: 6px 8px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--ok-border);
+  background: var(--ok-bg);
+  color: var(--ok-ink);
+  font-size: 0.75rem;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.evidence-banner.warn {
+  border-color: var(--warn-border);
+  background: var(--warn-bg);
+  color: var(--warn-ink);
+}
+
+.evidence-banner-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.input-missing {
+  border-color: var(--warn-ink) !important;
+  background: var(--warn-bg) !important;
+}
+
+.intake-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.intake-panel input[type="file"] {
+  font-family: var(--sans);
+  font-size: 0.75rem;
+  color: var(--ink-body);
+  width: 100%;
+}
+
+.intake-result {
+  border: 1px solid var(--rule);
+  border-radius: var(--radius-sheet);
+  background: var(--paper-subtle);
+  padding: 9px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  font-size: 0.77rem;
+}
+
+.intake-result-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.intake-list {
+  margin: 0;
+  padding-left: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.intake-list li {
+  font-family: var(--mono);
+  font-size: 0.72rem;
+  color: var(--ink-body);
+}
+
+.intake-subhead {
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--ink-strong);
+}
 
 .spec-form {
   display: flex;
@@ -1176,7 +1367,128 @@ input::placeholder {
     font-size: 0.67rem;
     line-height: 1.22;
   }
-  .spec-form {
+  .rail-inputs-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 9px;
+}
+
+.rail-inputs-head .section-heading {
+  margin-bottom: 0;
+}
+
+.mini-seg {
+  display: inline-flex;
+  gap: 2px;
+  background: var(--paper-tint);
+  padding: 2px;
+  border: 1px solid var(--rule);
+  border-radius: var(--radius-control);
+}
+
+.mini-seg-btn {
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-muted);
+  font-family: var(--sans);
+  font-size: 0.73rem;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: var(--radius-control);
+  cursor: pointer;
+}
+
+.mini-seg-btn.active {
+  background: var(--paper-sheet);
+  color: var(--ink-strong);
+  border-color: var(--rule);
+}
+
+.evidence-banner {
+  margin-bottom: 8px;
+  padding: 6px 8px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--ok-border);
+  background: var(--ok-bg);
+  color: var(--ok-ink);
+  font-size: 0.75rem;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.evidence-banner.warn {
+  border-color: var(--warn-border);
+  background: var(--warn-bg);
+  color: var(--warn-ink);
+}
+
+.evidence-banner-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.input-missing {
+  border-color: var(--warn-ink) !important;
+  background: var(--warn-bg) !important;
+}
+
+.intake-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.intake-panel input[type="file"] {
+  font-family: var(--sans);
+  font-size: 0.75rem;
+  color: var(--ink-body);
+  width: 100%;
+}
+
+.intake-result {
+  border: 1px solid var(--rule);
+  border-radius: var(--radius-sheet);
+  background: var(--paper-subtle);
+  padding: 9px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  font-size: 0.77rem;
+}
+
+.intake-result-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.intake-list {
+  margin: 0;
+  padding-left: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.intake-list li {
+  font-family: var(--mono);
+  font-size: 0.72rem;
+  color: var(--ink-body);
+}
+
+.intake-subhead {
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--ink-strong);
+}
+
+.spec-form {
     gap: 2px;
   }
   .input-pair-header {

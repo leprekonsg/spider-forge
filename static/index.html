@@ -29,10 +29,29 @@
         </button>
       </nav>
     </div>
-    <div id="printer-pill" class="printer-meta" title="Active calibrated printer profile">
+    <button id="printer-pill" type="button" class="printer-meta" title="Click to switch or calibrate active printer profile" aria-expanded="false" aria-controls="profile-drawer">
       Loading printer profile...
-    </div>
+    </button>
   </header>
+
+  <section id="profile-drawer" class="profile-drawer hidden" aria-label="Printer profile calibration">
+    <div class="profile-drawer-inner">
+      <div class="profile-select-group">
+        <label for="profile-select" class="profile-label">Active Printer Profile</label>
+        <select id="profile-select"></select>
+        <span id="profile-effective-note" class="metric-chip">Effective min wall: —</span>
+      </div>
+      <form id="form-profile" class="profile-create-form">
+        <input name="id" type="text" placeholder="id (e.g. fdm_06_petg)" required pattern="[a-z0-9][a-z0-9_-]{1,47}">
+        <input name="name" type="text" placeholder="Profile name" required>
+        <input name="material" type="text" placeholder="Material" value="PETG" required>
+        <input name="nozzle_diameter_mm" type="number" step="0.05" min="0.1" max="2.0" value="0.6" title="Nozzle diameter (mm)" required>
+        <input name="u_print_mm" type="number" step="0.05" min="0" max="2.0" value="0.25" title="Print tolerance ±u (mm)" required>
+        <input name="min_wall_mm" type="number" step="0.1" min="0.4" max="10" value="1.6" title="Min wall (mm)" required>
+        <button type="submit" class="btn secondary tiny-submit">Save &amp; Use</button>
+      </form>
+    </div>
+  </section>
 
   <nav class="workflow-rail" aria-label="Verification workflow stages">
     <div class="workflow-inner">
@@ -88,7 +107,34 @@
       </section>
 
       <section class="rail-section rail-inputs">
-        <h2 class="section-heading">Measured Inputs (mm)</h2>
+        <div class="rail-inputs-head">
+          <h2 class="section-heading">Measured Inputs (mm)</h2>
+          <div class="mini-seg" role="tablist" aria-label="Input source">
+            <button id="mode-manual" class="mini-seg-btn active" type="button" role="tab" aria-selected="true">Calipers</button>
+            <button id="mode-intake" class="mini-seg-btn" type="button" role="tab" aria-selected="false">Photo</button>
+          </div>
+        </div>
+
+        <div id="evidence-banner" class="evidence-banner hidden"></div>
+
+        <div id="panel-intake" class="intake-panel hidden">
+          <p class="helper-text">Upload a photo next to a millimeter ruler or run the offline replay fixture. Hidden mating features are refused rather than guessed.</p>
+          <form id="form-intake" class="spec-form">
+            <div class="input-row single-val">
+              <label for="intake-description">Part description</label>
+              <input id="intake-description" name="description" type="text" placeholder="e.g. loose phone desk cradle">
+            </div>
+            <div class="input-row single-val">
+              <label for="intake-file">Ruler photo</label>
+              <input id="intake-file" name="photo" type="file" accept="image/jpeg,image/png,image/webp">
+            </div>
+            <div class="form-actions">
+              <button id="btn-intake-replay" type="button" class="btn secondary">Sample Replay</button>
+              <button id="btn-intake-run" type="submit" class="btn primary">Inspect &amp; Route</button>
+            </div>
+          </form>
+          <div id="intake-result" class="intake-result hidden"></div>
+        </div>
 
         <form id="form-shim" class="spec-form">
           <div class="input-pair-header">
@@ -323,6 +369,12 @@
     <section class="sheet">
       <h2 class="sheet-title">Saved Builds</h2>
       <div id="builds-list" class="record-list"></div>
+    </section>
+
+    <section class="sheet">
+      <h2 class="sheet-title">Unsupported Geometry Demand Log</h2>
+      <p class="sheet-sub">Logged rigid parts without a verified template yet — used to prioritize future templates.</p>
+      <div id="unsupported-list" class="record-list"></div>
     </section>
   </main>
 

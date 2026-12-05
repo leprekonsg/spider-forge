@@ -540,6 +540,88 @@ NODE_CDP_RUNNER = textwrap.dedent(
           `Stage 3 and Promote disagreed when multiple coupons passed: ${JSON.stringify(p2Gate.multiPassAgreement)}`
         );
 
+        // ------------------------------------------------------------------
+        // Phase 3: Photo Intake Evidence Gate, Unsupported Log & Profiles UI
+        // ------------------------------------------------------------------
+        const p3 = await cdp.evalAsync(`(async () => {
+          // 1. Run Sample Photo Replay -> MISSING_EVIDENCE -> Apply to Caliper Inputs
+          document.getElementById("mode-intake").click();
+          document.getElementById("btn-intake-replay").click();
+          const deadline1 = Date.now() + 5000;
+          while (Date.now() < deadline1 && !document.getElementById("btn-apply-intake")) {
+            await new Promise((r) => setTimeout(r, 30));
+          }
+          const intakeHtmlText = document.getElementById("intake-result").textContent;
+          document.getElementById("btn-apply-intake").click();
+          await new Promise((r) => setTimeout(r, 60));
+
+          const afterApply = {
+            intakeHidden: document.getElementById("panel-intake").classList.contains("hidden"),
+            openingVal: document.getElementById("shim-opening").value,
+            deviceMissing: document.getElementById("shim-device").classList.contains("input-missing"),
+            depthMissing: document.getElementById("shim-depth").classList.contains("input-missing"),
+            evidenceBannerText: document.getElementById("evidence-banner").textContent,
+            pendingEvidenceCount: state.pendingEvidenceIds.length,
+          };
+
+          // 2. Route an UNSUPPORTED_GEOMETRY part -> verify it logs into Fit History view
+          document.getElementById("mode-intake").click();
+          document.getElementById("intake-description").value = "custom hexagonal router dust shoe";
+          document.getElementById("btn-intake-run").click();
+          const deadline2 = Date.now() + 5000;
+          while (Date.now() < deadline2 && !document.getElementById("intake-result").textContent.includes("UNSUPPORTED GEOMETRY")) {
+            await new Promise((r) => setTimeout(r, 30));
+          }
+          const unsupOutcomeText = document.getElementById("intake-result").textContent;
+          document.getElementById("nav-history").click();
+          await new Promise((r) => setTimeout(r, 40));
+          const unsupHistoryText = document.getElementById("unsupported-list").textContent;
+          document.getElementById("nav-workbench").click();
+          document.getElementById("mode-manual").click();
+
+          // 3. Create & activate a 0.6 mm PETG printer profile from the topbar drawer
+          document.getElementById("printer-pill").click();
+          const profForm = document.getElementById("form-profile");
+          profForm.elements["id"].value = "fdm_06_petg";
+          profForm.elements["name"].value = "0.6 mm PETG";
+          profForm.elements["material"].value = "PETG";
+          profForm.elements["nozzle_diameter_mm"].value = "0.6";
+          profForm.elements["u_print_mm"].value = "0.35";
+          profForm.elements["min_wall_mm"].value = "1.6";
+          profForm.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+          const deadline3 = Date.now() + 5000;
+          while (Date.now() < deadline3 && !document.getElementById("printer-pill").textContent.includes("PETG")) {
+            await new Promise((r) => setTimeout(r, 30));
+          }
+          const afterProfile = {
+            pillText: document.getElementById("printer-pill").textContent,
+            activeProfileId: state.activePrinterProfileId,
+            effectiveNote: document.getElementById("profile-effective-note").textContent,
+          };
+
+          return { intakeHtmlText, afterApply, unsupOutcomeText, unsupHistoryText, afterProfile };
+        })()`);
+
+        assert(p3.intakeHtmlText.includes("MISSING EVIDENCE"), `Expected MISSING EVIDENCE in intake result: ${p3.intakeHtmlText}`);
+        assert(
+          p3.afterApply.intakeHidden &&
+            p3.afterApply.openingVal === "17" &&
+            p3.afterApply.deviceMissing &&
+            p3.afterApply.depthMissing &&
+            p3.afterApply.pendingEvidenceCount === 2 &&
+            p3.afterApply.evidenceBannerText.includes("Photo evidence"),
+          `Apply to Caliper Inputs did not wire missing highlights & evidence: ${JSON.stringify(p3.afterApply)}`
+        );
+        assert(p3.unsupOutcomeText.includes("UNSUPPORTED GEOMETRY"), "Expected UNSUPPORTED GEOMETRY outcome");
+        assert(p3.unsupHistoryText.includes("custom hexagonal router dust shoe"), `Expected logged unsupported request in history: ${p3.unsupHistoryText}`);
+        assert(
+          p3.afterProfile.activeProfileId === "fdm_06_petg" &&
+            p3.afterProfile.pillText.includes("PETG") &&
+            p3.afterProfile.pillText.includes("0.6 mm") &&
+            p3.afterProfile.effectiveNote.includes("1.80 mm"),
+          `Printer profile switch did not update topbar & effective min wall: ${JSON.stringify(p3.afterProfile)}`
+        );
+
         console.log(JSON.stringify({ ok: true }));
       } finally {
         if (cdp) cdp.close();

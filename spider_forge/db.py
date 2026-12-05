@@ -278,6 +278,58 @@ def upsert_printer_profile(conn: sqlite3.Connection, profile: PrinterProfile) ->
         )
 
 
+def get_printer_profile(conn: sqlite3.Connection, profile_id: str) -> PrinterProfile | None:
+    row = conn.execute(
+        "SELECT id, name, nozzle_diameter_mm, min_wall_perimeters, min_wall_mm, "
+        "u_print_mm, material, slicer_profile, layer_height_mm "
+        "FROM printer_profiles WHERE id = ?",
+        (profile_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    return PrinterProfile(
+        id=row["id"],
+        name=row["name"],
+        nozzle_diameter_mm=float(row["nozzle_diameter_mm"]),
+        min_wall_perimeters=int(row["min_wall_perimeters"]),
+        min_wall_mm=float(row["min_wall_mm"]),
+        u_print_mm=float(row["u_print_mm"]),
+        material=row["material"],
+        slicer_profile=row["slicer_profile"],
+        layer_height_mm=float(row["layer_height_mm"]),
+    )
+
+
+def list_printer_profiles(
+    conn: sqlite3.Connection,
+    default_profile: PrinterProfile | None = None,
+) -> list[PrinterProfile]:
+    if default_profile is not None and get_printer_profile(conn, default_profile.id) is None:
+        upsert_printer_profile(conn, default_profile)
+    rows = conn.execute(
+        "SELECT id, name, nozzle_diameter_mm, min_wall_perimeters, min_wall_mm, "
+        "u_print_mm, material, slicer_profile, layer_height_mm "
+        "FROM printer_profiles ORDER BY id ASC"
+    ).fetchall()
+    profiles = [
+        PrinterProfile(
+            id=r["id"],
+            name=r["name"],
+            nozzle_diameter_mm=float(r["nozzle_diameter_mm"]),
+            min_wall_perimeters=int(r["min_wall_perimeters"]),
+            min_wall_mm=float(r["min_wall_mm"]),
+            u_print_mm=float(r["u_print_mm"]),
+            material=r["material"],
+            slicer_profile=r["slicer_profile"],
+            layer_height_mm=float(r["layer_height_mm"]),
+        )
+        for r in rows
+    ]
+    if default_profile is not None:
+        profiles.sort(key=lambda p: (0 if p.id == default_profile.id else 1, p.id))
+    return profiles
+
+
 def save_part_build(conn: sqlite3.Connection, manifest: BuildManifest) -> str:
     upsert_printer_profile(conn, manifest.printer_profile)
     with conn:
@@ -446,6 +498,25 @@ def log_unsupported_request(
             (rid, part_type, description, _dumps(measurements), reason),
         )
     return rid
+
+
+def list_unsupported_requests(conn: sqlite3.Connection, *, limit: int = 25) -> list[dict]:
+    rows = conn.execute(
+        "SELECT id, part_type, description, measurements_json, reason, logged_at "
+        "FROM unsupported_requests ORDER BY logged_at DESC, rowid DESC LIMIT ?",
+        (limit,),
+    ).fetchall()
+    return [
+        {
+            "id": r["id"],
+            "part_type": r["part_type"],
+            "description": r["description"],
+            "measurements": json.loads(r["measurements_json"]),
+            "reason": r["reason"],
+            "logged_at": r["logged_at"],
+        }
+        for r in rows
+    ]
 
 
 def import_compatibility_passport(
