@@ -15,6 +15,7 @@ const state = {
   activePlan: null,
   activeBuild: null,
   activeArtifactLabel: null,
+  stlLoadSeq: 0,
   mesh: null,
   cam: { yaw: 0.68, pitch: 0.46, zoom: 1.0, preset: "iso", animFrame: 0, dragging: false, lastX: 0, lastY: 0 },
 };
@@ -588,6 +589,34 @@ function renderToleranceGauge(plan, templateName) {
 
 /* ---------- Workflow Stepper + Stage State ---------- */
 
+function firstFailedGateCheck(build) {
+  for (const art of (build && build.artifacts) || []) {
+    const gr = art.gate_report;
+    if (!gr || gr.passed) continue;
+    const failedFeature = (gr.feature_checks || []).find((fc) => !fc.passed);
+    if (failedFeature) {
+      return { artifact: art.label, check: failedFeature.name };
+    }
+    const mc = gr.mesh_check;
+    if (mc) {
+      if (!mc.is_watertight) return { artifact: art.label, check: "watertight_mesh" };
+      if (!mc.is_volume) return { artifact: art.label, check: "solid_volume" };
+      if (!mc.bbox_within_tolerance) return { artifact: art.label, check: "mesh_bounding_box" };
+    }
+    return { artifact: art.label, check: (gr.failure_reasons && gr.failure_reasons[0]) || "cad_gate" };
+  }
+  return null;
+}
+
+function setViewportEmptyMessage(title, subtitle) {
+  const emptyEl = document.getElementById("viewport-empty");
+  if (!emptyEl) return;
+  const titleEl = emptyEl.querySelector(".empty-title");
+  const subEl = emptyEl.querySelector(".empty-sub");
+  if (titleEl) titleEl.textContent = title;
+  if (subEl) subEl.textContent = subtitle;
+}
+
 function updateWorkflowStepper() {
   const s1 = document.getElementById("step-1");
   const s2 = document.getElementById("step-2");
@@ -617,10 +646,32 @@ function updateWorkflowStepper() {
   if (build.source_coupon_trial_id) {
     s2.classList.add("done");
     s3.classList.add("done");
-    s4.classList.add(build.fit_readiness === "READY_FROM_COUPON" ? "done" : "attention");
     document.getElementById("step-2-sub").textContent = "Coupons verified";
     document.getElementById("step-3-sub").textContent = `Trial ${build.source_coupon_trial_id}`;
+    if (!build.all_gates_passed || build.fit_readiness === "BLOCKED") {
+      const failed = firstFailedGateCheck(build);
+      s4.classList.add("attention");
+      document.getElementById("step-4-sub").textContent = failed
+        ? `Gate failed: ${failed.check} — inspect certificate`
+        : "Full-part CAD gate failed — inspect certificate";
+      return;
+    }
+    s4.classList.add(build.fit_readiness === "READY_FROM_COUPON" ? "done" : "attention");
     document.getElementById("step-4-sub").textContent = build.fit_readiness === "READY_FROM_COUPON" ? "Promoted & ready to print" : "Condition/geometry mismatch";
+    return;
+  }
+
+  if (!build.all_gates_passed || build.fit_readiness === "BLOCKED") {
+    const failed = firstFailedGateCheck(build);
+    const passingArtifacts = (build.artifacts || []).filter((a) => a.gate_report && a.gate_report.passed);
+    s2.classList.add("attention");
+    document.getElementById("step-2-sub").textContent = failed
+      ? `Gate failed: ${failed.check} (${failed.artifact})`
+      : "CAD gate failed — inspect certificate";
+    document.getElementById("step-3-sub").textContent = passingArtifacts.length > 0
+      ? `Inspect failed check; only ${passingArtifacts.map((a) => a.label).join(", ")} passed`
+      : "Blocked until CAD gates pass";
+    document.getElementById("step-4-sub").textContent = "Blocked by failed CAD gate";
     return;
   }
 
@@ -829,9 +880,11 @@ function renderGateCertificate(artifact) {
 }
 
 async function loadArtifactPreview(build, artifact) {
+  const loadSeq = ++state.stlLoadSeq;
   state.activeBuild = build;
   state.activePlan = build.clearance_plan;
   state.activeArtifactLabel = artifact.label;
+  state.mesh = null;
 
   renderReadinessFromBuild(build);
   renderToleranceGauge(build.clearance_plan, build.template_name);
@@ -845,13 +898,51 @@ async function loadArtifactPreview(build, artifact) {
   document.getElementById("viewer-meta").textContent =
     `BBox ${b[0].toFixed(2)} × ${b[1].toFixed(2)} × ${b[2].toFixed(2)} mm · Orientation: ${build.intended_print_orientation} · Drag to orbit, scroll to zoom`;
 
-  if (artifact.stl_url) {
+  const isStillSelected = () =>
+    loadSeq === state.stlLoadSeq &&
+    state.activeBuild &&
+    state.activeBuild.build_id === build.build_id &&
+    state.activeArtifactLabel === artifact.label;
+
+  if (!artifact.stl_url) {
+    setViewportEmptyMessage(
+      `No STL exported for ${artifact.label}`,
+      "This artifact has no downloadable STL mesh attached."
+    );
+    renderStl();
+    return;
+  }
+
+  setViewportEmptyMessage(
+    `Loading ${artifact.label}.stl...`,
+    "Fetching compiled binary STL geometry for inspection."
+  );
+  renderStl();
+
+  try {
     const resp = await fetch(artifact.stl_url);
-    if (resp.ok) {
-      const buf = await resp.arrayBuffer();
-      state.mesh = parseBinaryStl(buf);
+    if (!isStillSelected()) return;
+    if (!resp.ok) {
+      state.mesh = null;
+      setViewportEmptyMessage(
+        `Failed to load ${artifact.label}.stl`,
+        `Server returned HTTP ${resp.status}. Select another artifact or rebuild.`
+      );
       renderStl();
+      return;
     }
+    const buf = await resp.arrayBuffer();
+    if (!isStillSelected()) return;
+    state.mesh = parseBinaryStl(buf);
+    renderStl();
+  } catch (err) {
+    if (!isStillSelected()) return;
+    state.mesh = null;
+    setViewportEmptyMessage(
+      `Failed to load ${artifact.label}.stl`,
+      err && err.message ? err.message : "Network error while fetching STL geometry."
+    );
+    renderStl();
   }
 }
 
@@ -860,12 +951,12 @@ async function loadArtifactPreview(build, artifact) {
 function syncTrialRail() {
   const sec = document.getElementById("rail-trial-section");
   const buildSel = document.getElementById("trial-build-select");
-  const varSel = document.getElementById("trial-variant-select");
-  const orientInput = document.getElementById("trial-orientation");
-  const promoteBox = document.getElementById("promote-callout");
 
   if (!state.builds.length) {
     sec.classList.add("hidden");
+    const promoteBox = document.getElementById("promote-callout");
+    promoteBox.classList.add("hidden");
+    promoteBox.replaceChildren();
     return;
   }
   sec.classList.remove("hidden");
@@ -879,54 +970,64 @@ function syncTrialRail() {
   if (state.builds.some((b) => b.build_id === preferredId)) {
     buildSel.value = preferredId;
   }
-  updateVariantOptions();
-
-  const chosen = state.builds.find((b) => b.build_id === buildSel.value);
-  if (chosen) {
-    orientInput.placeholder = `Auto (${chosen.intended_print_orientation})`;
-    document.getElementById("trial-context-note").textContent =
-      `Log bench fit for ${chosen.build_id} (${chosen.intended_print_orientation}). Passing coupons unlock full-part promotion.`;
-
-    const winningCoupons = state.trials.filter(
-      (t) =>
-        t.part_build_id === chosen.build_id &&
-        t.artifact_role === "coupon" &&
-        t.verdict === "PASS" &&
-        !t.legacy_unvalidated
-    );
-    if (winningCoupons.length > 0) {
-      const latestWin = winningCoupons[winningCoupons.length - 1];
-      promoteBox.classList.remove("hidden");
-      promoteBox.replaceChildren(
-        el("div", {
-          text: `Winning coupon recorded: ${latestWin.variant_label} (${latestWin.id}, ${latestWin.material}, ${latestWin.print_orientation}).`,
-        }),
-        el("button", {
-          type: "button",
-          className: "btn primary full",
-          text: `Promote ${latestWin.variant_label} → Full Part`,
-          onClick: () => handlePromote(latestWin.id),
-        })
-      );
-    } else {
-      promoteBox.classList.add("hidden");
-      promoteBox.replaceChildren();
-    }
-  }
+  syncTrialSelection(buildSel.value);
 }
 
-function updateVariantOptions() {
+function syncTrialSelection(buildId) {
   const buildSel = document.getElementById("trial-build-select");
   const varSel = document.getElementById("trial-variant-select");
-  const chosen = state.builds.find((b) => b.build_id === buildSel.value);
+  const orientInput = document.getElementById("trial-orientation");
+  const contextNote = document.getElementById("trial-context-note");
+  const promoteBox = document.getElementById("promote-callout");
+  const targetId = buildId || buildSel.value;
+  const chosen = state.builds.find((b) => b.build_id === targetId);
+
   varSel.replaceChildren();
-  if (!chosen) return;
+  promoteBox.classList.add("hidden");
+  promoteBox.replaceChildren();
+
+  if (!chosen) {
+    orientInput.placeholder = "Auto from build";
+    contextNote.textContent = "Select a compiled build to log a physical bench fit trial.";
+    return;
+  }
+
   for (const art of chosen.artifacts) {
     const short = art.role === "coupon" ? art.label.replace(/^coupon_/, "") : art.label;
     varSel.appendChild(
       el("option", {
         value: JSON.stringify({ role: art.role, variant: short }),
         text: `${art.role}: ${short}`,
+      })
+    );
+  }
+
+  orientInput.placeholder = `Auto (${chosen.intended_print_orientation})`;
+  contextNote.textContent = chosen.all_gates_passed
+    ? `Log bench fit for ${chosen.build_id} (${chosen.intended_print_orientation}). Passing coupons unlock full-part promotion.`
+    : `Build ${chosen.build_id} has failed CAD gates (${chosen.intended_print_orientation}). Inspect the verification certificate before printing.`;
+
+  const winningCoupons = state.trials.filter(
+    (t) =>
+      t.part_build_id === chosen.build_id &&
+      t.artifact_role === "coupon" &&
+      t.verdict === "PASS" &&
+      !t.legacy_unvalidated
+  );
+  if (chosen.all_gates_passed && winningCoupons.length > 0) {
+    const latestWin = winningCoupons[winningCoupons.length - 1];
+    promoteBox.classList.remove("hidden");
+    promoteBox.replaceChildren(
+      el("div", {
+        text: `Winning coupon recorded for ${chosen.build_id}: ${latestWin.variant_label} (${latestWin.id}, ${latestWin.material}, ${latestWin.print_orientation}).`,
+      }),
+      el("button", {
+        type: "button",
+        className: "btn primary full",
+        "data-trial-id": latestWin.id,
+        "data-build-id": chosen.build_id,
+        text: `Promote ${latestWin.variant_label} → Full Part`,
+        onClick: () => handlePromote(latestWin.id),
       })
     );
   }
@@ -1195,7 +1296,8 @@ function setupEvents() {
   });
   document.getElementById("step-2").addEventListener("click", () => {
     setView("workbench");
-    document.getElementById("stl-canvas").scrollIntoView({ behavior: "smooth", block: "center" });
+    const targetId = state.activeBuild && !state.activeBuild.all_gates_passed ? "gate-sheet" : "stl-canvas";
+    document.getElementById(targetId).scrollIntoView({ behavior: "smooth", block: "center" });
   });
   document.getElementById("step-3").addEventListener("click", () => {
     setView("workbench");
@@ -1213,11 +1315,16 @@ function setupEvents() {
   for (const btn of [document.getElementById("tab-shim"), document.getElementById("tab-knob")]) {
     btn.addEventListener("click", async () => {
       setTemplate(btn.dataset.template);
+      state.stlLoadSeq += 1;
       state.activeBuild = null;
       state.activeArtifactLabel = null;
       state.mesh = null;
       document.getElementById("artifact-bar").classList.add("hidden");
       document.getElementById("gate-sheet").classList.add("hidden");
+      setViewportEmptyMessage(
+        "No compiled STL loaded yet",
+        "Click Build & Gate Coupons on the left to compile real STEP + STL files and verify every feature check."
+      );
       renderStl();
       try {
         await runPlan(state.template);
@@ -1242,7 +1349,17 @@ function setupEvents() {
 
   document.getElementById("btn-plan-shim").addEventListener("click", async () => {
     try {
+      state.stlLoadSeq += 1;
       state.activeBuild = null;
+      state.activeArtifactLabel = null;
+      state.mesh = null;
+      document.getElementById("artifact-bar").classList.add("hidden");
+      document.getElementById("gate-sheet").classList.add("hidden");
+      setViewportEmptyMessage(
+        "No compiled STL loaded yet",
+        "Click Build & Gate Coupons on the left to compile real STEP + STL files and verify every feature check."
+      );
+      renderStl();
       const plan = await runPlan("cradle_shim");
       setBanner(plan.feasible ? "ok" : "err", plan.feasible ? "Updated signed clearance intervals." : "Plan blocked — see details below.");
     } catch (err) {
@@ -1268,7 +1385,17 @@ function setupEvents() {
 
   document.getElementById("btn-plan-knob").addEventListener("click", async () => {
     try {
+      state.stlLoadSeq += 1;
       state.activeBuild = null;
+      state.activeArtifactLabel = null;
+      state.mesh = null;
+      document.getElementById("artifact-bar").classList.add("hidden");
+      document.getElementById("gate-sheet").classList.add("hidden");
+      setViewportEmptyMessage(
+        "No compiled STL loaded yet",
+        "Click Build & Gate Coupons on the left to compile real STEP + STL files and verify every feature check."
+      );
+      renderStl();
       const plan = await runPlan("d_shaft_knob");
       setBanner(plan.feasible ? "ok" : "err", plan.feasible ? "Updated signed D-bore clearance intervals." : "Plan blocked — see details below.");
     } catch (err) {
@@ -1292,7 +1419,9 @@ function setupEvents() {
     }
   });
 
-  document.getElementById("trial-build-select").addEventListener("change", updateVariantOptions);
+  document.getElementById("trial-build-select").addEventListener("change", (e) => {
+    syncTrialSelection(e.currentTarget.value);
+  });
 
   document.getElementById("form-trial").addEventListener("submit", async (e) => {
     e.preventDefault();
