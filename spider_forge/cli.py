@@ -22,6 +22,7 @@ from spider_forge.db import (
     connect,
     get_part_build,
     get_print_trial,
+    get_printer_profile,
     import_compatibility_passport,
     log_unsupported_request,
     paired_trial_report,
@@ -261,15 +262,23 @@ def _cmd_promote_coupon(args: argparse.Namespace) -> int:
             x is not None
             for x in (args.printer_profile_id, args.material, args.slicer_profile)
         ):
-            base = source_manifest.printer_profile
-            updates = {}
             if args.printer_profile_id is not None:
-                updates["id"] = args.printer_profile_id
+                registered = get_printer_profile(conn, args.printer_profile_id)
+                base = (
+                    registered
+                    if registered is not None
+                    else source_manifest.printer_profile.model_copy(
+                        update={"id": args.printer_profile_id}
+                    )
+                )
+            else:
+                base = source_manifest.printer_profile
+            updates = {}
             if args.material is not None:
                 updates["material"] = args.material
             if args.slicer_profile is not None:
                 updates["slicer_profile"] = args.slicer_profile
-            intended_profile = base.model_copy(update=updates)
+            intended_profile = base.model_copy(update=updates) if updates else base
 
         if source_manifest.template_name == "d_shaft_knob":
             manifest = build_full_knob_from_trial(

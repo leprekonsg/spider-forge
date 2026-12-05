@@ -330,8 +330,33 @@ def list_printer_profiles(
     return profiles
 
 
+def ensure_printer_profile(conn: sqlite3.Connection, profile: PrinterProfile) -> None:
+    """Insert a printer profile only when its ID does not yet exist in the registry.
+
+    Prevents historical or promoted build snapshots from overwriting an active
+    calibrated profile saved under the same ID.
+    """
+    with conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO printer_profiles (id, name, nozzle_diameter_mm, "
+            "min_wall_perimeters, min_wall_mm, u_print_mm, material, slicer_profile, "
+            "layer_height_mm) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                profile.id,
+                profile.name,
+                profile.nozzle_diameter_mm,
+                profile.min_wall_perimeters,
+                profile.min_wall_mm,
+                profile.u_print_mm,
+                profile.material,
+                profile.slicer_profile,
+                profile.layer_height_mm,
+            ),
+        )
+
+
 def save_part_build(conn: sqlite3.Connection, manifest: BuildManifest) -> str:
-    upsert_printer_profile(conn, manifest.printer_profile)
+    ensure_printer_profile(conn, manifest.printer_profile)
     with conn:
         conn.execute(
             "INSERT OR REPLACE INTO part_builds (id, template_name, template_version, "

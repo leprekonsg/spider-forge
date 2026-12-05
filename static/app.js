@@ -16,7 +16,7 @@ const state = {
   trials: [],
   unsupportedRequests: [],
   report: null,
-  pendingEvidenceIds: [],
+  evidenceBindings: { template: null, byField: {} },
   pendingMissingKeys: [],
   lastIntake: null,
   activePlan: null,
@@ -993,6 +993,7 @@ function syncTrialRail() {
 function syncTrialSelection(buildId) {
   const buildSel = document.getElementById("trial-build-select");
   const varSel = document.getElementById("trial-variant-select");
+  const matInput = document.getElementById("trial-material");
   const orientInput = document.getElementById("trial-orientation");
   const contextNote = document.getElementById("trial-context-note");
   const promoteBox = document.getElementById("promote-callout");
@@ -1004,6 +1005,8 @@ function syncTrialSelection(buildId) {
   promoteBox.replaceChildren();
 
   if (!chosen) {
+    matInput.placeholder = "Auto from build";
+    if (matInput.dataset.userEdited !== "true") matInput.value = "";
     orientInput.placeholder = "Auto from build";
     contextNote.textContent = "Select a compiled build to log a physical bench fit trial.";
     return;
@@ -1019,10 +1022,16 @@ function syncTrialSelection(buildId) {
     );
   }
 
+  const buildMaterial = (chosen.printer_profile && chosen.printer_profile.material) || "PLA";
+  matInput.placeholder = `Auto (${buildMaterial})`;
+  if (matInput.dataset.userEdited !== "true") {
+    matInput.value = buildMaterial;
+  }
+
   orientInput.placeholder = `Auto (${chosen.intended_print_orientation})`;
   contextNote.textContent = chosen.all_gates_passed
-    ? `Log bench fit for ${chosen.build_id} (${chosen.intended_print_orientation}). Passing coupons unlock full-part promotion.`
-    : `Build ${chosen.build_id} has failed CAD gates (${chosen.intended_print_orientation}). Inspect the verification certificate before printing.`;
+    ? `Log bench fit for ${chosen.build_id} (${buildMaterial}, ${chosen.intended_print_orientation}). Passing coupons unlock full-part promotion.`
+    : `Build ${chosen.build_id} has failed CAD gates (${buildMaterial}, ${chosen.intended_print_orientation}). Inspect the verification certificate before printing.`;
 
   const latestWin = latestPassingCouponTrial(chosen.build_id);
   if (chosen.all_gates_passed && latestWin) {
@@ -1248,11 +1257,35 @@ function setInputMode(mode) {
   document.getElementById("form-knob").classList.toggle("hidden", isIntake || state.template !== "d_shaft_knob");
 }
 
+function clearEvidenceBindings() {
+  state.evidenceBindings = { template: null, byField: {} };
+  state.pendingMissingKeys = [];
+  clearMissingInputHighlights();
+  renderEvidenceBanner();
+}
+
+function activeEvidenceIdsForTemplate(tpl) {
+  if (state.evidenceBindings.template !== tpl) return [];
+  const form = document.getElementById(tpl === "cradle_shim" ? "form-shim" : "form-knob");
+  if (!form) return [];
+  const ids = [];
+  for (const [fieldName, binding] of Object.entries(state.evidenceBindings.byField)) {
+    const fieldEl = form.elements[fieldName];
+    if (!fieldEl || fieldEl.value === "") continue;
+    const val = Number(fieldEl.value);
+    if (Number.isFinite(val) && Math.abs(val - binding.acceptedValue) <= 1e-6) {
+      ids.push(binding.evidenceId);
+    }
+  }
+  return ids;
+}
+
 function renderEvidenceBanner() {
   const box = document.getElementById("evidence-banner");
   if (!box) return;
-  const hasEvidence = state.pendingEvidenceIds.length > 0;
-  const hasMissing = state.pendingMissingKeys.length > 0;
+  const activeIds = activeEvidenceIdsForTemplate(state.template);
+  const hasEvidence = activeIds.length > 0;
+  const hasMissing = state.evidenceBindings.template === state.template && state.pendingMissingKeys.length > 0;
   if (!hasEvidence && !hasMissing) {
     box.classList.add("hidden");
     box.replaceChildren();
@@ -1263,19 +1296,14 @@ function renderEvidenceBanner() {
   const topRow = el("div", { className: "evidence-banner-row" }, [
     el("strong", {
       text: hasMissing
-        ? `Photo evidence (${state.pendingEvidenceIds.length}) — measure highlighted missing fields`
-        : `Photo evidence attached (${state.pendingEvidenceIds.length} verified readings)`,
+        ? `Photo evidence (${activeIds.length}) — measure highlighted missing fields`
+        : `Photo evidence attached (${activeIds.length} verified readings)`,
     }),
     el("button", {
       type: "button",
       className: "btn tiny",
       text: "Clear",
-      onClick: () => {
-        state.pendingEvidenceIds = [];
-        state.pendingMissingKeys = [];
-        clearMissingInputHighlights();
-        renderEvidenceBanner();
-      },
+      onClick: () => clearEvidenceBindings(),
     }),
   ]);
   const children = [topRow];
@@ -1295,6 +1323,77 @@ function clearMissingInputHighlights() {
   }
 }
 
+const REQUIRED_FIELDS_BY_TEMPLATE = {
+  cradle_shim: [
+    ["usable_opening_mm", "usable_opening_mm"],
+    ["device_thickness_mm", "device_thickness_mm"],
+    ["slot_width_mm", "slot_width_mm"],
+    ["insertion_depth_mm", "insertion_depth_mm"],
+  ],
+  d_shaft_knob: [
+    ["shaft_diameter_mm", "shaft_diameter_mm"],
+    ["shaft_flat_thickness_mm", "shaft_flat_thickness_mm"],
+    ["shaft_length_mm", "shaft_length_mm"],
+    ["knob_outer_diameter_mm", "knob_outer_diameter_mm"],
+    ["knob_height_mm", "knob_height_mm"],
+  ],
+};
+
+function validateTemplateInputsBeforeAction(tpl) {
+  const form = document.getElementById(tpl === "cradle_shim" ? "form-shim" : "form-knob");
+  const missing = [];
+  let firstMissingEl = null;
+  for (const [key, fieldName] of REQUIRED_FIELDS_BY_TEMPLATE[tpl] || []) {
+    const fieldEl = form.elements[fieldName];
+    if (!fieldEl) continue;
+    const raw = fieldEl.value.trim();
+    const num = Number(raw);
+    if (raw === "" || !Number.isFinite(num) || num <= 0) {
+      missing.push(key);
+      fieldEl.classList.add("input-missing");
+      if (!firstMissingEl) firstMissingEl = fieldEl;
+    }
+  }
+  if (missing.length > 0) {
+    if (state.evidenceBindings.template === tpl) {
+      state.pendingMissingKeys = missing;
+      renderEvidenceBanner();
+    }
+    if (firstMissingEl) firstMissingEl.focus();
+    setBanner("err", `Measure and enter required fields before continuing: ${missing.join(", ")}.`);
+    return false;
+  }
+  return true;
+}
+
+function handleTemplateFormInput(tpl, fieldName) {
+  const form = document.getElementById(tpl === "cradle_shim" ? "form-shim" : "form-knob");
+  const fieldEl = form.elements[fieldName];
+  if (!fieldEl) return;
+
+  // Invalidate photo evidence binding immediately if user edits an accepted value
+  if (state.evidenceBindings.template === tpl && state.evidenceBindings.byField[fieldName]) {
+    const binding = state.evidenceBindings.byField[fieldName];
+    const num = Number(fieldEl.value);
+    if (fieldEl.value.trim() === "" || !Number.isFinite(num) || Math.abs(num - binding.acceptedValue) > 1e-6) {
+      delete state.evidenceBindings.byField[fieldName];
+    }
+  }
+
+  // Update missing-field highlight & pendingMissingKeys live
+  const num = Number(fieldEl.value);
+  const valid = fieldEl.value.trim() !== "" && Number.isFinite(num) && num > 0;
+  if (valid) {
+    fieldEl.classList.remove("input-missing");
+    const mapping = INTAKE_KEY_TO_INPUT[tpl] || {};
+    const matchedKey = Object.keys(mapping).find((k) => mapping[k][0] === fieldName);
+    if (matchedKey) {
+      state.pendingMissingKeys = state.pendingMissingKeys.filter((k) => k !== matchedKey);
+    }
+  }
+  renderEvidenceBanner();
+}
+
 const INTAKE_KEY_TO_INPUT = {
   cradle_shim: {
     usable_opening_mm: ["usable_opening_mm", "opening_u_mm"],
@@ -1312,6 +1411,31 @@ const INTAKE_KEY_TO_INPUT = {
   },
 };
 
+function renderMissingEvidenceStage(tpl, decision) {
+  document.getElementById("stage-title").textContent = `${humanTemplateName(tpl)} — Missing Measurements`;
+  document.getElementById("stage-next").textContent =
+    "Measure and enter the highlighted missing fields on the left before calculating clearance or compiling coupons.";
+  const gatePill = document.getElementById("pill-cad-gate");
+  gatePill.className = "badge neutral";
+  gatePill.textContent = "NOT BUILT";
+  const fitPill = document.getElementById("pill-fit-readiness");
+  fitPill.className = "badge warn";
+  fitPill.textContent = "MISSING EVIDENCE";
+
+  const alerts = document.getElementById("plan-alerts");
+  const qs = decision.questions || [];
+  alerts.replaceChildren(
+    ...qs.map((q) => el("div", { className: "notice warn", text: `${q.key}: ${q.text}` }))
+  );
+
+  state.activePlan = null;
+  document.getElementById("tolerance-gauge-wrap").replaceChildren();
+  document.getElementById("gauge-metrics").replaceChildren();
+  document.getElementById("artifact-bar").classList.add("hidden");
+  document.getElementById("gate-sheet").classList.add("hidden");
+  updateWorkflowStepper();
+}
+
 function applyIntakeToInputs(result) {
   const decision = result.route_decision || {};
   const tpl = decision.template_name;
@@ -1327,13 +1451,22 @@ function applyIntakeToInputs(result) {
   const mapping = INTAKE_KEY_TO_INPUT[tpl] || {};
   const accepted = result.merged_measurements || result.accepted_from_photo || {};
   const uncertainties = result.merged_uncertainties_mm || result.accepted_uncertainties_mm || {};
+  const evidenceByKey = result.evidence_by_key || {};
 
+  const byField = {};
   for (const [key, val] of Object.entries(accepted)) {
     const pair = mapping[key];
     if (!pair) continue;
     const [valField, uField] = pair;
     if (form.elements[valField]) {
       form.elements[valField].value = String(val);
+      if (evidenceByKey[key]) {
+        byField[valField] = {
+          key,
+          evidenceId: evidenceByKey[key],
+          acceptedValue: Number(val),
+        };
+      }
     }
     if (uField && form.elements[uField] && uncertainties[key] !== undefined) {
       form.elements[uField].value = String(uncertainties[key]);
@@ -1347,12 +1480,14 @@ function applyIntakeToInputs(result) {
     if (!pair) continue;
     const fieldEl = form.elements[pair[0]];
     if (fieldEl) {
+      fieldEl.value = "";
+      fieldEl.placeholder = "Measure (mm)";
       fieldEl.classList.add("input-missing");
       if (!firstMissingEl) firstMissingEl = fieldEl;
     }
   }
 
-  state.pendingEvidenceIds = Array.isArray(result.evidence_ids) ? [...result.evidence_ids] : [];
+  state.evidenceBindings = { template: tpl, byField };
   state.pendingMissingKeys = [...missingKeys];
   renderEvidenceBanner();
 
@@ -1360,13 +1495,20 @@ function applyIntakeToInputs(result) {
   state.activeBuild = null;
   state.activeArtifactLabel = null;
   state.mesh = null;
+  setViewportEmptyMessage(
+    "No compiled STL loaded yet",
+    missingKeys.length > 0
+      ? "Enter the highlighted missing bench measurements on the left before compiling coupons."
+      : "Click Build & Gate Coupons on the left to compile real STEP + STL files and verify every feature check."
+  );
   renderStl();
-  runPlan(tpl).catch((err) => setBanner("err", err.message));
 
-  if (firstMissingEl) {
-    firstMissingEl.focus();
-    setBanner("warn", `Applied photo measurements. Measure highlighted missing fields: ${missingKeys.join(", ")}.`);
+  if (missingKeys.length > 0) {
+    renderMissingEvidenceStage(tpl, decision);
+    if (firstMissingEl) firstMissingEl.focus();
+    setBanner("warn", `Cleared missing fields — measure before building: ${missingKeys.join(", ")}.`);
   } else {
+    runPlan(tpl).catch((err) => setBanner("err", err.message));
     setBanner("ok", "Applied verified photo measurements with attached evidence provenance.");
   }
 }
@@ -1507,7 +1649,11 @@ function setView(viewName) {
 }
 
 function setTemplate(tpl) {
+  const changed = state.template !== tpl;
   state.template = tpl;
+  if (changed && state.evidenceBindings.template && state.evidenceBindings.template !== tpl) {
+    clearEvidenceBindings();
+  }
   const isShim = tpl === "cradle_shim";
   const isIntake = state.inputMode === "intake";
   document.getElementById("tab-shim").classList.toggle("active", isShim);
@@ -1519,6 +1665,7 @@ function setTemplate(tpl) {
   document.getElementById("sign-rule-box").textContent = isShim
     ? "Remaining clearance C = gap − shim thickness. Thicker shim tightens fit."
     : "Bore clearance C = printed bore − shaft diameter. Larger bore loosens fit.";
+  renderEvidenceBanner();
 }
 
 /* ---------- API Payload & Action Handlers ---------- */
@@ -1550,8 +1697,9 @@ function shimPayload(includeCouponsOnly) {
   if (state.activePrinterProfileId) {
     p.printer_profile_id = state.activePrinterProfileId;
   }
-  if (includeCouponsOnly && state.pendingEvidenceIds.length > 0) {
-    p.evidence_ids = [...state.pendingEvidenceIds];
+  if (includeCouponsOnly) {
+    const eids = activeEvidenceIdsForTemplate("cradle_shim");
+    if (eids.length > 0) p.evidence_ids = eids;
   }
   return p;
 }
@@ -1568,8 +1716,9 @@ function knobPayload(includeCouponsOnly) {
   if (state.activePrinterProfileId) {
     p.printer_profile_id = state.activePrinterProfileId;
   }
-  if (includeCouponsOnly && state.pendingEvidenceIds.length > 0) {
-    p.evidence_ids = [...state.pendingEvidenceIds];
+  if (includeCouponsOnly) {
+    const eids = activeEvidenceIdsForTemplate("d_shaft_knob");
+    if (eids.length > 0) p.evidence_ids = eids;
   }
   return p;
 }
@@ -1655,7 +1804,9 @@ function setupEvents() {
     state.activePrinterProfileId = e.currentTarget.value;
     renderPrinterProfiles();
     try {
-      await runPlan(state.template);
+      if (state.pendingMissingKeys.length === 0) {
+        await runPlan(state.template);
+      }
       setBanner("ok", `Switched active printer profile to ${state.activePrinterProfileId}.`);
     } catch (err) {
       setBanner("err", err.message);
@@ -1681,7 +1832,9 @@ function setupEvents() {
       const listData = await apiJson("/api/printer-profiles");
       state.printerProfiles = listData.printer_profiles || [saved];
       renderPrinterProfiles();
-      await runPlan(state.template);
+      if (state.pendingMissingKeys.length === 0) {
+        await runPlan(state.template);
+      }
       setBanner("ok", `Saved and activated printer profile ${saved.id} (effective min wall ${saved.effective_min_wall_mm.toFixed(2)} mm).`);
     } catch (err) {
       setBanner("err", `Profile rejected: ${err.message}`);
@@ -1775,7 +1928,15 @@ function setupEvents() {
       : "Build Coupons + Full Knob";
   });
 
+  document.getElementById("form-shim").addEventListener("input", (e) => {
+    if (e.target && e.target.name) handleTemplateFormInput("cradle_shim", e.target.name);
+  });
+  document.getElementById("form-knob").addEventListener("input", (e) => {
+    if (e.target && e.target.name) handleTemplateFormInput("d_shaft_knob", e.target.name);
+  });
+
   document.getElementById("btn-plan-shim").addEventListener("click", async () => {
+    if (!validateTemplateInputsBeforeAction("cradle_shim")) return;
     try {
       state.stlLoadSeq += 1;
       state.activeBuild = null;
@@ -1797,15 +1958,13 @@ function setupEvents() {
 
   document.getElementById("form-shim").addEventListener("submit", async (e) => {
     e.preventDefault();
+    if (!validateTemplateInputsBeforeAction("cradle_shim")) return;
     const btn = document.getElementById("btn-build-shim");
     btn.disabled = true;
     try {
       setBanner("warn", "Compiling cradle_shim B-rep geometry and running cad_gate...");
       const manifest = await apiJson("/api/build/shim", { method: "POST", body: JSON.stringify(shimPayload(true)) });
-      state.pendingEvidenceIds = [];
-      state.pendingMissingKeys = [];
-      clearMissingInputHighlights();
-      renderEvidenceBanner();
+      clearEvidenceBindings();
       setBanner(manifest.all_gates_passed ? "ok" : "err", `Built ${manifest.build_id} (${manifest.artifacts.length} artifacts).`);
       await refreshState(manifest.build_id);
     } catch (err) {
@@ -1816,6 +1975,7 @@ function setupEvents() {
   });
 
   document.getElementById("btn-plan-knob").addEventListener("click", async () => {
+    if (!validateTemplateInputsBeforeAction("d_shaft_knob")) return;
     try {
       state.stlLoadSeq += 1;
       state.activeBuild = null;
@@ -1837,15 +1997,13 @@ function setupEvents() {
 
   document.getElementById("form-knob").addEventListener("submit", async (e) => {
     e.preventDefault();
+    if (!validateTemplateInputsBeforeAction("d_shaft_knob")) return;
     const btn = document.getElementById("btn-build-knob");
     btn.disabled = true;
     try {
       setBanner("warn", "Compiling d_shaft_knob B-rep geometry and running cross-section bore gate...");
       const manifest = await apiJson("/api/build/knob", { method: "POST", body: JSON.stringify(knobPayload(true)) });
-      state.pendingEvidenceIds = [];
-      state.pendingMissingKeys = [];
-      clearMissingInputHighlights();
-      renderEvidenceBanner();
+      clearEvidenceBindings();
       setBanner(manifest.all_gates_passed ? "ok" : "err", `Built ${manifest.build_id} (${manifest.artifacts.length} artifacts).`);
       await refreshState(manifest.build_id);
     } catch (err) {
@@ -1857,6 +2015,14 @@ function setupEvents() {
 
   document.getElementById("trial-build-select").addEventListener("change", (e) => {
     syncTrialSelection(e.currentTarget.value);
+  });
+
+  document.getElementById("trial-material").addEventListener("input", (e) => {
+    const elInput = e.currentTarget;
+    const chosen = state.builds.find((b) => b.build_id === document.getElementById("trial-build-select").value);
+    const defaultMat = (chosen && chosen.printer_profile && chosen.printer_profile.material) || "PLA";
+    const typed = elInput.value.trim();
+    elInput.dataset.userEdited = typed !== "" && typed !== defaultMat ? "true" : "false";
   });
 
   document.getElementById("form-trial").addEventListener("submit", async (e) => {
@@ -1879,6 +2045,7 @@ function setupEvents() {
         notes: form.elements["notes"].value.trim(),
       };
       const trial = await apiJson("/api/trials", { method: "POST", body: JSON.stringify(body) });
+      form.elements["material"].dataset.userEdited = "false";
       setBanner("ok", `Recorded ${trial.artifact_role} trial ${trial.id} (${trial.verdict}, ${trial.print_orientation}).`);
       await refreshState(trial.part_build_id);
     } catch (err) {

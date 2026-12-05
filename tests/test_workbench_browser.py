@@ -541,7 +541,11 @@ NODE_CDP_RUNNER = textwrap.dedent(
         );
 
         // ------------------------------------------------------------------
-        // Phase 3: Photo Intake Evidence Gate, Unsupported Log & Profiles UI
+        // Phase 3 + P1/P2 Hardening:
+        //   - Incomplete photo clears missing fields & blocks build submission
+        //   - Photo evidence bound to {template, field, acceptedValue}
+        //   - Unsupported Geometry demand log & Printer Profile calibration
+        //   - Trial material defaults to selected build's profile (PETG vs PLA)
         // ------------------------------------------------------------------
         const p3 = await cdp.evalAsync(`(async () => {
           // 1. Run Sample Photo Replay -> MISSING_EVIDENCE -> Apply to Caliper Inputs
@@ -558,11 +562,45 @@ NODE_CDP_RUNNER = textwrap.dedent(
           const afterApply = {
             intakeHidden: document.getElementById("panel-intake").classList.contains("hidden"),
             openingVal: document.getElementById("shim-opening").value,
+            deviceVal: document.getElementById("shim-device").value,
+            depthVal: document.getElementById("shim-depth").value,
             deviceMissing: document.getElementById("shim-device").classList.contains("input-missing"),
             depthMissing: document.getElementById("shim-depth").classList.contains("input-missing"),
+            readinessPill: document.getElementById("pill-fit-readiness").textContent,
             evidenceBannerText: document.getElementById("evidence-banner").textContent,
-            pendingEvidenceCount: state.pendingEvidenceIds.length,
+            activeShimEvidenceCount: activeEvidenceIdsForTemplate("cradle_shim").length,
           };
+
+          // Attempting to build with missing fields MUST be blocked (0 POST /api/build/shim calls)
+          let blockedBuildCalls = 0;
+          const origFetch = window.fetch.bind(window);
+          window.fetch = async (url, opts = {}) => {
+            if (url === "/api/build/shim") blockedBuildCalls += 1;
+            return origFetch(url, opts);
+          };
+          document.getElementById("form-shim").dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+          await new Promise((r) => setTimeout(r, 40));
+          const blockedBanner = document.getElementById("status-banner").textContent;
+          window.fetch = origFetch;
+
+          // Editing an accepted photo field invalidates ONLY that field's evidence ID
+          const openingEl = document.getElementById("shim-opening");
+          openingEl.value = "18.5";
+          openingEl.dispatchEvent(new Event("input", { bubbles: true }));
+          const evidenceAfterEdit = activeEvidenceIdsForTemplate("cradle_shim").length;
+
+          // Switching to D-Shaft Knob MUST NOT carry over cradle photo evidence
+          document.getElementById("tab-knob").click();
+          await new Promise((r) => setTimeout(r, 40));
+          const knobPayloadAfterSwitch = knobPayload(true);
+          const evidenceBannerHiddenOnKnob = document.getElementById("evidence-banner").classList.contains("hidden");
+
+          // Restore shim defaults for subsequent tests
+          document.getElementById("tab-shim").click();
+          await new Promise((r) => setTimeout(r, 40));
+          document.getElementById("shim-opening").value = "17.0";
+          document.getElementById("shim-device").value = "11.4";
+          document.getElementById("shim-depth").value = "28.0";
 
           // 2. Route an UNSUPPORTED_GEOMETRY part -> verify it logs into Fit History view
           document.getElementById("mode-intake").click();
@@ -579,7 +617,8 @@ NODE_CDP_RUNNER = textwrap.dedent(
           document.getElementById("nav-workbench").click();
           document.getElementById("mode-manual").click();
 
-          // 3. Create & activate a 0.6 mm PETG printer profile from the topbar drawer
+          // 3. Create & activate a 0.6 mm PETG printer profile, build under it, and verify
+          //    trial form defaults material to PETG (not hardcoded PLA) while preserving explicit override
           document.getElementById("printer-pill").click();
           const profForm = document.getElementById("form-profile");
           profForm.elements["id"].value = "fdm_06_petg";
@@ -599,18 +638,85 @@ NODE_CDP_RUNNER = textwrap.dedent(
             effectiveNote: document.getElementById("profile-effective-note").textContent,
           };
 
-          return { intakeHtmlText, afterApply, unsupOutcomeText, unsupHistoryText, afterProfile };
+          // Compile a real shim coupon build under fdm_06_petg (PETG)
+          const petgBuild = await apiJson("/api/build/shim", {
+            method: "POST",
+            body: JSON.stringify(shimPayload(true)),
+          });
+          await refreshState(petgBuild.build_id);
+
+          const matEl = document.getElementById("trial-material");
+          const buildSel = document.getElementById("trial-build-select");
+          const petgDefaultMat = matEl.value;
+          const petgPlaceholder = matEl.placeholder;
+
+          // Switch to Build A (PLA) -> material auto-updates to PLA
+          buildSel.value = ${JSON.stringify(scenario.build_a_id)};
+          buildSel.dispatchEvent(new Event("change", { bubbles: true }));
+          const plaAutoMat = matEl.value;
+
+          // Switch back to PETG build -> material auto-updates back to PETG and records PETG
+          buildSel.value = petgBuild.build_id;
+          buildSel.dispatchEvent(new Event("change", { bubbles: true }));
+          const petgBackMat = matEl.value;
+
+          document.getElementById("form-trial").dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+          const deadline4 = Date.now() + 5000;
+          while (Date.now() < deadline4 && !state.trials.some((t) => t.part_build_id === petgBuild.build_id)) {
+            await new Promise((r) => setTimeout(r, 30));
+          }
+          const recordedPetgTrial = state.trials.find((t) => t.part_build_id === petgBuild.build_id);
+
+          // Explicit user override ("ASA") must survive switching builds
+          matEl.value = "ASA";
+          matEl.dispatchEvent(new Event("input", { bubbles: true }));
+          buildSel.value = ${JSON.stringify(scenario.build_a_id)};
+          buildSel.dispatchEvent(new Event("change", { bubbles: true }));
+          const overridePreservedMat = matEl.value;
+
+          return {
+            intakeHtmlText,
+            afterApply,
+            blockedBuildCalls,
+            blockedBanner,
+            evidenceAfterEdit,
+            knobEvidenceIds: knobPayloadAfterSwitch.evidence_ids || [],
+            evidenceBannerHiddenOnKnob,
+            unsupOutcomeText,
+            unsupHistoryText,
+            afterProfile,
+            trialMaterialCheck: {
+              petgDefaultMat,
+              petgPlaceholder,
+              plaAutoMat,
+              petgBackMat,
+              recordedMaterial: recordedPetgTrial ? recordedPetgTrial.material : null,
+              overridePreservedMat,
+            },
+          };
         })()`);
 
         assert(p3.intakeHtmlText.includes("MISSING EVIDENCE"), `Expected MISSING EVIDENCE in intake result: ${p3.intakeHtmlText}`);
         assert(
           p3.afterApply.intakeHidden &&
             p3.afterApply.openingVal === "17" &&
+            p3.afterApply.deviceVal === "" &&
+            p3.afterApply.depthVal === "" &&
             p3.afterApply.deviceMissing &&
             p3.afterApply.depthMissing &&
-            p3.afterApply.pendingEvidenceCount === 2 &&
+            p3.afterApply.readinessPill === "MISSING EVIDENCE" &&
+            p3.afterApply.activeShimEvidenceCount === 2 &&
             p3.afterApply.evidenceBannerText.includes("Photo evidence"),
-          `Apply to Caliper Inputs did not wire missing highlights & evidence: ${JSON.stringify(p3.afterApply)}`
+          `Apply to Caliper Inputs must clear missing fields & bind photo evidence: ${JSON.stringify(p3.afterApply)}`
+        );
+        assert(
+          p3.blockedBuildCalls === 0 && p3.blockedBanner.includes("device_thickness_mm"),
+          `Build with missing fields was not blocked: calls=${p3.blockedBuildCalls}, banner=${p3.blockedBanner}`
+        );
+        assert(p3.evidenceAfterEdit === 1, `Editing accepted photo value must drop its evidence ID, got ${p3.evidenceAfterEdit}`);
+        assert(
+          p3.knobEvidenceIds.length === 0 && p3.evidenceBannerHiddenOnKnob,
+          `Cradle evidence leaked into knob template: ${JSON.stringify(p3.knobEvidenceIds)}`
         );
         assert(p3.unsupOutcomeText.includes("UNSUPPORTED GEOMETRY"), "Expected UNSUPPORTED GEOMETRY outcome");
         assert(p3.unsupHistoryText.includes("custom hexagonal router dust shoe"), `Expected logged unsupported request in history: ${p3.unsupHistoryText}`);
@@ -620,6 +726,15 @@ NODE_CDP_RUNNER = textwrap.dedent(
             p3.afterProfile.pillText.includes("0.6 mm") &&
             p3.afterProfile.effectiveNote.includes("1.80 mm"),
           `Printer profile switch did not update topbar & effective min wall: ${JSON.stringify(p3.afterProfile)}`
+        );
+        assert(
+          p3.trialMaterialCheck.petgDefaultMat === "PETG" &&
+            p3.trialMaterialCheck.petgPlaceholder === "Auto (PETG)" &&
+            p3.trialMaterialCheck.plaAutoMat === "PLA" &&
+            p3.trialMaterialCheck.petgBackMat === "PETG" &&
+            p3.trialMaterialCheck.recordedMaterial === "PETG" &&
+            p3.trialMaterialCheck.overridePreservedMat === "ASA",
+          `Trial material default/override failed: ${JSON.stringify(p3.trialMaterialCheck)}`
         );
 
         console.log(JSON.stringify({ ok: true }));

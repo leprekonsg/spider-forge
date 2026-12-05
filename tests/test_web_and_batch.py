@@ -290,3 +290,90 @@ def test_web_printer_profiles_persist_and_affect_planning_and_builds(tmp_path: P
     assert r_build.status_code == 200
     assert r_build.json()["printer_profile"]["id"] == "fdm_06_petg"
     assert r_build.json()["printer_profile"]["material"] == "PETG"
+
+
+def test_promote_resolves_target_profile_without_overwriting_saved_calibration(tmp_path: Path):
+    app = create_app(data_dir=tmp_path / "wb")
+    client = TestClient(app)
+
+    # 1. Build coupon under default profile A (fdm_04_pla_std: 0.4 mm PLA, u_print=0.20) and pass it
+    shim_req = {
+        "usable_opening_mm": 17.0,
+        "opening_u_mm": 0.5,
+        "device_thickness_mm": 11.4,
+        "device_u_mm": 0.3,
+        "slot_width_mm": 78.0,
+        "slot_width_u_mm": 0.5,
+        "insertion_depth_mm": 28.0,
+        "insertion_depth_u_mm": 0.5,
+        "coupons_only": True,
+    }
+    build_a = client.post("/api/build/shim", json=shim_req).json()
+    trial_a = client.post(
+        "/api/trials",
+        json={
+            "part_build_id": build_a["build_id"],
+            "artifact_role": "coupon",
+            "variant_label": "looser_0p2mm",
+            "slicer_estimate_seconds": 300,
+            "seats_fully": True,
+            "play_removed": True,
+            "removable_by_hand": True,
+        },
+    ).json()
+
+    # 2. Save calibrated profile B (fdm_06_petg: 0.6 mm PETG, u_print=0.35)
+    r_prof = client.post(
+        "/api/printer-profiles",
+        json={
+            "id": "fdm_06_petg",
+            "name": "0.6 mm PETG",
+            "nozzle_diameter_mm": 0.6,
+            "min_wall_perimeters": 3,
+            "min_wall_mm": 1.6,
+            "u_print_mm": 0.35,
+            "material": "PETG",
+            "slicer_profile": "0.30mm_draft",
+            "layer_height_mm": 0.3,
+        },
+    )
+    assert r_prof.status_code == 200
+
+    # 3. Unknown profile on promote returns 404
+    assert (
+        client.post(
+            "/api/promote",
+            json={"trial_id": trial_a["id"], "printer_profile_id": "nonexistent_prof"},
+        ).status_code
+        == 404
+    )
+
+    # 4. Promote trial A targeting saved profile B -> uses B's real settings & does NOT overwrite B
+    r_promo = client.post(
+        "/api/promote",
+        json={"trial_id": trial_a["id"], "printer_profile_id": "fdm_06_petg"},
+    )
+    assert r_promo.status_code == 200
+    promo = r_promo.json()
+    assert promo["printer_profile"]["id"] == "fdm_06_petg"
+    assert promo["printer_profile"]["nozzle_diameter_mm"] == 0.6
+    assert promo["printer_profile"]["u_print_mm"] == 0.35
+    assert promo["printer_profile"]["material"] == "PETG"
+    assert promo["fit_readiness"] == "COUPON_REQUIRED"
+    assert promo["print_condition_mismatches"]
+
+    # 5. One-off material override on promote must NOT overwrite default profile A in registry
+    r_override = client.post(
+        "/api/promote",
+        json={"trial_id": trial_a["id"], "material": "ASA"},
+    )
+    assert r_override.status_code == 200
+    assert r_override.json()["printer_profile"]["material"] == "ASA"
+
+    profiles = {
+        p["id"]: p for p in client.get("/api/printer-profiles").json()["printer_profiles"]
+    }
+    assert profiles["fdm_06_petg"]["nozzle_diameter_mm"] == 0.6
+    assert profiles["fdm_06_petg"]["u_print_mm"] == 0.35
+    assert profiles["fdm_06_petg"]["material"] == "PETG"
+    assert profiles["fdm_04_pla_std"]["material"] == "PLA"

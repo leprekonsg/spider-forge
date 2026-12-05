@@ -439,6 +439,7 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
             merged_u.setdefault(key, 0.2)
 
         evidence_ids: list[str] = []
+        evidence_by_key: dict[str, str] = {}
         unsupported_id: str | None = None
         conn = connect(db_path)
         try:
@@ -453,6 +454,7 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
                     read_label=read_label,
                 )
                 evidence_ids.append(eid)
+                evidence_by_key[k] = eid
             for k, val_mm in clean_answers.items():
                 eid = record_measurement_evidence(
                     conn,
@@ -464,6 +466,7 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
                     read_label="workbench_followup",
                 )
                 evidence_ids.append(eid)
+                evidence_by_key[k] = eid
 
             merged_req = PartRequest(
                 description=extract.description,
@@ -497,6 +500,7 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
                 "merged_measurements": merged,
                 "merged_uncertainties_mm": merged_u,
                 "evidence_ids": evidence_ids,
+                "evidence_by_key": evidence_by_key,
                 "route_decision": decision.model_dump(mode="json"),
                 "unsupported_request_id": unsupported_id,
                 "notes": extract.notes,
@@ -641,15 +645,16 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
                 x is not None
                 for x in (req.printer_profile_id, req.material, req.slicer_profile)
             ):
-                base = source_manifest.printer_profile
-                updates = {}
                 if req.printer_profile_id is not None:
-                    updates["id"] = req.printer_profile_id
+                    base = _resolve_profile(conn, policy, req.printer_profile_id)
+                else:
+                    base = source_manifest.printer_profile
+                updates = {}
                 if req.material is not None:
                     updates["material"] = req.material
                 if req.slicer_profile is not None:
                     updates["slicer_profile"] = req.slicer_profile
-                intended_profile = base.model_copy(update=updates)
+                intended_profile = base.model_copy(update=updates) if updates else base
 
             if source_manifest.template_name == "d_shaft_knob":
                 manifest = build_full_knob_from_trial(
