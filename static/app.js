@@ -617,6 +617,17 @@ function setViewportEmptyMessage(title, subtitle) {
   if (subEl) subEl.textContent = subtitle;
 }
 
+function latestPassingCouponTrial(buildId) {
+  const winningCoupons = state.trials.filter(
+    (t) =>
+      t.part_build_id === buildId &&
+      t.artifact_role === "coupon" &&
+      t.verdict === "PASS" &&
+      !t.legacy_unvalidated
+  );
+  return winningCoupons.length > 0 ? winningCoupons[winningCoupons.length - 1] : null;
+}
+
 function updateWorkflowStepper() {
   const s1 = document.getElementById("step-1");
   const s2 = document.getElementById("step-2");
@@ -640,8 +651,7 @@ function updateWorkflowStepper() {
   s1.classList.add("done");
   document.getElementById("step-1-sub").textContent = `${humanTemplateName(build.template_name)} planned`;
 
-  const buildTrials = state.trials.filter((t) => t.part_build_id === build.build_id);
-  const passingCoupon = buildTrials.find((t) => t.artifact_role === "coupon" && t.verdict === "PASS" && !t.legacy_unvalidated);
+  const passingCoupon = latestPassingCouponTrial(build.build_id);
 
   if (build.source_coupon_trial_id) {
     s2.classList.add("done");
@@ -1007,15 +1017,8 @@ function syncTrialSelection(buildId) {
     ? `Log bench fit for ${chosen.build_id} (${chosen.intended_print_orientation}). Passing coupons unlock full-part promotion.`
     : `Build ${chosen.build_id} has failed CAD gates (${chosen.intended_print_orientation}). Inspect the verification certificate before printing.`;
 
-  const winningCoupons = state.trials.filter(
-    (t) =>
-      t.part_build_id === chosen.build_id &&
-      t.artifact_role === "coupon" &&
-      t.verdict === "PASS" &&
-      !t.legacy_unvalidated
-  );
-  if (chosen.all_gates_passed && winningCoupons.length > 0) {
-    const latestWin = winningCoupons[winningCoupons.length - 1];
+  const latestWin = latestPassingCouponTrial(chosen.build_id);
+  if (chosen.all_gates_passed && latestWin) {
     promoteBox.classList.remove("hidden");
     promoteBox.replaceChildren(
       el("div", {
@@ -1296,8 +1299,18 @@ function setupEvents() {
   });
   document.getElementById("step-2").addEventListener("click", () => {
     setView("workbench");
-    const targetId = state.activeBuild && !state.activeBuild.all_gates_passed ? "gate-sheet" : "stl-canvas";
-    document.getElementById(targetId).scrollIntoView({ behavior: "smooth", block: "center" });
+    if (state.activeBuild && !state.activeBuild.all_gates_passed) {
+      const failed = firstFailedGateCheck(state.activeBuild);
+      const failedArt = failed
+        ? (state.activeBuild.artifacts || []).find((a) => a.label === failed.artifact)
+        : null;
+      if (failedArt && state.activeArtifactLabel !== failedArt.label) {
+        loadArtifactPreview(state.activeBuild, failedArt);
+      }
+      document.getElementById("gate-sheet").scrollIntoView({ behavior: "smooth", block: "center" });
+      return;
+    }
+    document.getElementById("stl-canvas").scrollIntoView({ behavior: "smooth", block: "center" });
   });
   document.getElementById("step-3").addEventListener("click", () => {
     setView("workbench");

@@ -451,20 +451,63 @@ NODE_CDP_RUNNER = textwrap.dedent(
             s3Sub: document.getElementById("step-3-sub").textContent,
           };
 
-          // Also test partial gate failure (1 failed artifact, 1 passing artifact)
+          // Also test partial gate failure (1 failed artifact, 1 passing artifact):
+          // select the PASSING artifact first, then click Stage 2 and verify
+          // the certificate switches to the failed artifact and shows its FAIL check.
           const partialBuild = JSON.parse(JSON.stringify(templateBuild));
           partialBuild.artifacts[1].gate_report.passed = true;
-          state.activeBuild = partialBuild;
-          updateWorkflowStepper();
+          partialBuild.artifacts[1].gate_report.feature_checks[0].passed = true;
+          await loadArtifactPreview(partialBuild, partialBuild.artifacts[1]);
+
+          const beforeStep2Click = {
+            activeArtifact: state.activeArtifactLabel,
+            gateTitle: document.getElementById("gate-title").textContent,
+          };
+
+          document.getElementById("step-2").click();
+          await new Promise((r) => setTimeout(r, 30));
 
           const partialFailed = {
             s2Classes: Array.from(document.getElementById("step-2").classList),
             s2Sub: document.getElementById("step-2-sub").textContent,
             s3Classes: Array.from(document.getElementById("step-3").classList),
             s3Sub: document.getElementById("step-3-sub").textContent,
+            beforeStep2Click,
+            afterStep2Click: {
+              activeArtifact: state.activeArtifactLabel,
+              gateTitle: document.getElementById("gate-title").textContent,
+              gateTableText: document.getElementById("gate-table-wrap").textContent,
+            },
           };
 
-          return { allFailed, partialFailed };
+          // ------------------------------------------------------------------
+          // P2: Multiple passing coupons on same build — Stage 3 & Promote agree
+          // ------------------------------------------------------------------
+          const buildA = ${JSON.stringify(scenario.build_a_id)};
+          const respTrialA2 = await fetch("/api/trials", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              part_build_id: buildA,
+              artifact_role: "coupon",
+              variant_label: "looser_0p4mm",
+              slicer_estimate_seconds: 280,
+              seats_fully: true,
+              play_removed: true,
+              removable_by_hand: true,
+            }),
+          });
+          const trialA2 = await respTrialA2.json();
+          await refreshState(buildA);
+          const promoteBtnA2 = document.querySelector("#promote-callout button");
+          const multiPassAgreement = {
+            latestTrialId: trialA2.id,
+            step3Sub: document.getElementById("step-3-sub").textContent,
+            promoteBtnText: promoteBtnA2 ? promoteBtnA2.textContent : null,
+            promoteTrialId: promoteBtnA2 ? promoteBtnA2.getAttribute("data-trial-id") : null,
+          };
+
+          return { allFailed, partialFailed, multiPassAgreement };
         })()`);
 
         assert(p2Gate.allFailed.gatePill === "GATE FAILED", "Expected GATE FAILED pill");
@@ -481,6 +524,21 @@ NODE_CDP_RUNNER = textwrap.dedent(
         assert(!p2Gate.partialFailed.s2Classes.includes("done") && p2Gate.partialFailed.s2Classes.includes("attention"), "Partial gate failure must keep step-2 in attention");
         assert(!p2Gate.partialFailed.s3Classes.includes("active") && !p2Gate.partialFailed.s3Classes.includes("attention"), "Partial gate failure must not advance rail to step-3");
         assert(p2Gate.partialFailed.s3Sub.includes("coupon_looser_0p2mm"), "Partial gate failure must identify only the passing artifact");
+        assert(
+          p2Gate.partialFailed.beforeStep2Click.activeArtifact === "coupon_looser_0p2mm" &&
+            p2Gate.partialFailed.afterStep2Click.activeArtifact === "coupon_nominal" &&
+            p2Gate.partialFailed.afterStep2Click.gateTitle.includes("coupon_nominal") &&
+            p2Gate.partialFailed.afterStep2Click.gateTableText.includes("bore_insertion_path_clear") &&
+            p2Gate.partialFailed.afterStep2Click.gateTableText.includes("FAIL"),
+          `Clicking Stage 2 on partial failure must switch certificate to failed artifact: ${JSON.stringify(p2Gate.partialFailed)}`
+        );
+
+        assert(
+          p2Gate.multiPassAgreement.step3Sub === "looser_0p4mm PASS" &&
+            p2Gate.multiPassAgreement.promoteTrialId === p2Gate.multiPassAgreement.latestTrialId &&
+            p2Gate.multiPassAgreement.promoteBtnText.includes("looser_0p4mm"),
+          `Stage 3 and Promote disagreed when multiple coupons passed: ${JSON.stringify(p2Gate.multiPassAgreement)}`
+        );
 
         console.log(JSON.stringify({ ok: true }));
       } finally {
