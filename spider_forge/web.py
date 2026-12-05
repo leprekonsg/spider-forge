@@ -26,10 +26,12 @@ from spider_forge.config import (
     default_printer_profile,
     extract_model,
     gemini_api_key,
+    judge_model,
     load_contract,
     maybe_load_local_env,
     offline_replay,
     thinking_extract,
+    thinking_judge,
 )
 from spider_forge.db import (
     connect,
@@ -300,6 +302,8 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
             "offline_replay": offline_replay(),
             "extract_model": extract_model(),
             "thinking_level": thinking_extract(),
+            "judge_model": judge_model(),
+            "judge_thinking_level": thinking_judge(),
         }
 
     @app.get("/api/state")

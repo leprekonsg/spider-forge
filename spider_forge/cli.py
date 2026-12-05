@@ -901,8 +901,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_judge.add_argument("--artifact", default=None, help="Artifact label to judge (defaults to first artifact)")
     p_judge.add_argument("--source-photo", default=None, help="Optional reference photo of the real object")
     p_judge.add_argument("--offline", action="store_true", help="Run deterministic render + assembly check only")
-    p_judge.add_argument("--model", default=None, help="Gemini model override (default: MODEL_EXTRACT or gemini-4-hydrogen)")
-    p_judge.add_argument("--thinking-level", default=None, help="Thinking level override (default: THINKING_EXTRACT or low)")
+    p_judge.add_argument("--model", default=None, help="Gemini model override (default: MODEL_JUDGE or gemini-4-neon)")
+    p_judge.add_argument("--thinking-level", default=None, help="Thinking level override (default: THINKING_JUDGE or medium)")
     p_judge.set_defaults(func=_cmd_judge_build)
 
     p_serve = sub.add_parser("serve", help="Run the minimal local Spider Forge FastAPI workbench")

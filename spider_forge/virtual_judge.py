@@ -29,10 +29,10 @@ from PIL import Image, ImageDraw, ImageFont
 from pydantic import BaseModel, ConfigDict, Field
 
 from spider_forge.config import (
-    extract_model,
     gemini_api_key,
+    judge_model,
     offline_replay,
-    thinking_extract,
+    thinking_judge,
 )
 from spider_forge.intake import (
     MAX_PHOTO_UPLOAD_BYTES,
@@ -827,8 +827,8 @@ def _call_gemini_judge(
     model: str | None = None,
     thinking_level: str | None = None,
 ) -> tuple[VirtualJudgeOutput, str]:
-    resolved_model = (model or "").strip() or extract_model()
-    resolved_thinking = (thinking_level or "").strip().lower() or thinking_extract()
+    resolved_model = (model or "").strip() or judge_model()
+    resolved_thinking = (thinking_level or "").strip().lower() or thinking_judge()
 
     try:
         from google import genai
