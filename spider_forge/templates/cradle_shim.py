@@ -461,8 +461,13 @@ def compare_coupon_geometry(
     full_spec: ShimGeometrySpec,
     bbox_tolerance_mm: float = 0.15,
 ) -> list[str]:
-    """Compare tested geometry features on the source coupon artifact against the promoted full shim."""
+    """Compare tested geometry features and CAD gate status on the source coupon vs. promoted full shim."""
     mismatches: list[str] = []
+
+    # 0. Source coupon's own deterministic CAD/mesh gate must have passed
+    if not source_coupon.gate_report.passed:
+        reasons = ", ".join(source_coupon.gate_report.failure_reasons) or "gate_report.passed=False"
+        mismatches.append(f"source_coupon_gate_failed: {reasons}")
 
     # 1. Insertion length reproduced on the source coupon vs. promoted full shim
     coupon_height = float(source_coupon.gate_report.mesh_check.bbox_mm[1])

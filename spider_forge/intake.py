@@ -39,16 +39,24 @@ INTAKE_SYSTEM_INSTRUCTION = (
 
 
 class IntakeDimensionCandidate(BaseModel):
-    """One candidate measurement extracted from a photo or replay fixture."""
+    """One candidate measurement extracted from a photo or replay fixture.
+
+    The model reports the literal `value_as_written` and `unit_as_written` seen
+    in the photo; deterministic Python converts once to millimeters so a value
+    can never be double-converted.
+    """
 
     key: str = Field(
         description="Canonical measurement key (e.g. usable_opening_mm, device_thickness_mm, slot_width_mm, insertion_depth_mm, bottom_cable_cutout_width_mm)."
     )
-    value_mm: float | None = Field(
+    value_as_written: float | None = Field(
         default=None,
-        description="Numeric value in millimeters ONLY when directly visible; null if obscured.",
+        description="Literal numeric value as read on the ruler/caliper/label in `unit_as_written`; null if obscured.",
     )
-    unit_as_written: str = Field(default="mm")
+    unit_as_written: str = Field(
+        default="mm",
+        description="Exact unit shown in the photo/label (mm, cm, or in).",
+    )
     uncertainty_mm: float | None = Field(default=None, ge=0)
     visual_cue: str = Field(
         default="",
@@ -76,7 +84,8 @@ class PhotoIntakeExtract(BaseModel):
 
 class RejectedCandidate(BaseModel):
     key: str
-    value_mm: float | None
+    value_as_written: float | None
+    unit_as_written: str = "mm"
     reason: str
 
 
@@ -124,31 +133,52 @@ def gate_intake_extract(
     for cand in extract.dimensions:
         key = cand.key.strip()
         if not key:
-            rejected.append(RejectedCandidate(key="", value_mm=cand.value_mm, reason="empty_key"))
+            rejected.append(
+                RejectedCandidate(
+                    key="",
+                    value_as_written=cand.value_as_written,
+                    unit_as_written=cand.unit_as_written,
+                    reason="empty_key",
+                )
+            )
             continue
         if cand.is_obscured or key in obscured_set:
             rejected.append(
-                RejectedCandidate(key=key, value_mm=cand.value_mm, reason="marked_obscured")
+                RejectedCandidate(
+                    key=key,
+                    value_as_written=cand.value_as_written,
+                    unit_as_written=cand.unit_as_written,
+                    reason="marked_obscured",
+                )
             )
             continue
-        if cand.value_mm is None or cand.value_mm <= 0:
+        if cand.value_as_written is None or cand.value_as_written <= 0:
             rejected.append(
-                RejectedCandidate(key=key, value_mm=cand.value_mm, reason="missing_or_non_positive")
+                RejectedCandidate(
+                    key=key,
+                    value_as_written=cand.value_as_written,
+                    unit_as_written=cand.unit_as_written,
+                    reason="missing_or_non_positive",
+                )
             )
             continue
         if not cand.visual_cue.strip():
             rejected.append(
                 RejectedCandidate(
-                    key=key, value_mm=cand.value_mm, reason="missing_visual_cue"
+                    key=key,
+                    value_as_written=cand.value_as_written,
+                    unit_as_written=cand.unit_as_written,
+                    reason="missing_visual_cue",
                 )
             )
             continue
-        norm_mm = _normalize_to_mm(cand.value_mm, cand.unit_as_written)
+        norm_mm = _normalize_to_mm(cand.value_as_written, cand.unit_as_written)
         if norm_mm is None or norm_mm <= 0:
             rejected.append(
                 RejectedCandidate(
                     key=key,
-                    value_mm=cand.value_mm,
+                    value_as_written=cand.value_as_written,
+                    unit_as_written=cand.unit_as_written,
                     reason=f"unsupported_unit:{cand.unit_as_written}",
                 )
             )
@@ -169,7 +199,8 @@ def gate_intake_extract(
                 rejected.append(
                     RejectedCandidate(
                         key=key,
-                        value_mm=v,
+                        value_as_written=v,
+                        unit_as_written="mm",
                         reason="conflicting_candidates",
                     )
                 )

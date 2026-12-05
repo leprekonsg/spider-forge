@@ -7,7 +7,7 @@
       "dimensions": [
         {
           "key": "usable_opening_mm",
-          "value_mm": 17.0,
+          "value_as_written": 17.0,
           "unit_as_written": "mm",
           "uncertainty_mm": 0.5,
           "visual_cue": "Inner slot spans 10 mm to 27 mm mark on steel ruler",
@@ -15,7 +15,7 @@
         },
         {
           "key": "slot_width_mm",
-          "value_mm": 78.2,
+          "value_as_written": 78.2,
           "unit_as_written": "mm",
           "uncertainty_mm": 0.5,
           "visual_cue": "Inner side walls span 0 mm to 78.2 mm on metric ruler",
@@ -32,7 +32,7 @@
       "dimensions": [
         {
           "key": "slot_width_mm",
-          "value_mm": 78.0,
+          "value_as_written": 78.0,
           "unit_as_written": "mm",
           "uncertainty_mm": 0.5,
           "visual_cue": "Inner opening width reads 78 mm across front rim",
@@ -40,7 +40,7 @@
         },
         {
           "key": "usable_opening_mm",
-          "value_mm": 16.5,
+          "value_as_written": 16.5,
           "unit_as_written": "mm",
           "uncertainty_mm": 1.0,
           "visual_cue": "",

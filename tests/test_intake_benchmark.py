@@ -34,41 +34,52 @@ POLICY = load_contract()
 PROFILE = default_printer_profile(POLICY)
 
 
-def test_intake_gate_drops_obscured_ungrounded_and_conflicting_candidates():
+def test_intake_gate_converts_once_and_drops_obscured_ungrounded_conflicting():
     extract = PhotoIntakeExtract(
         part_type="cradle_shim",
         description="Desk cradle next to ruler",
         dimensions=[
-            # Valid cm reading -> normalized to 17.0 mm
+            # Literal cm reading -> converted once by Python to 17.0 mm (never 170 mm)
             IntakeDimensionCandidate(
                 key="usable_opening_mm",
-                value_mm=1.7,
+                value_as_written=1.7,
                 unit_as_written="cm",
                 visual_cue="1.7 cm between inner slot walls",
+            ),
+            # Literal inch reading -> converted once to 25.4 mm
+            IntakeDimensionCandidate(
+                key="custom_ref_mm",
+                value_as_written=1.0,
+                unit_as_written="in",
+                visual_cue="1.0 in on imperial ruler",
             ),
             # Marked obscured -> MUST be dropped
             IntakeDimensionCandidate(
                 key="insertion_depth_mm",
-                value_mm=28.0,
+                value_as_written=28.0,
+                unit_as_written="mm",
                 visual_cue="guessed depth",
                 is_obscured=True,
             ),
             # Empty visual_cue -> MUST be dropped as ungrounded
             IntakeDimensionCandidate(
                 key="device_thickness_mm",
-                value_mm=11.4,
+                value_as_written=11.4,
+                unit_as_written="mm",
                 visual_cue="",
                 is_obscured=False,
             ),
             # Conflicting width readings (spread > 0.5 mm) -> both MUST be dropped
             IntakeDimensionCandidate(
                 key="slot_width_mm",
-                value_mm=78.0,
+                value_as_written=78.0,
+                unit_as_written="mm",
                 visual_cue="78 mm on top ruler",
             ),
             IntakeDimensionCandidate(
                 key="slot_width_mm",
-                value_mm=80.5,
+                value_as_written=80.5,
+                unit_as_written="mm",
                 visual_cue="80.5 mm on bottom edge",
             ),
         ],
@@ -76,7 +87,10 @@ def test_intake_gate_drops_obscured_ungrounded_and_conflicting_candidates():
     )
 
     gated = gate_intake_extract(extract, POLICY)
-    assert gated.accepted_measurements == {"usable_opening_mm": 17.0}
+    assert gated.accepted_measurements == {
+        "usable_opening_mm": 17.0,
+        "custom_ref_mm": 25.4,
+    }
     assert gated.route_decision.outcome == "MISSING_EVIDENCE"
     assert gated.route_decision.missing_keys == [
         "device_thickness_mm",
@@ -99,7 +113,8 @@ def test_extract_from_photo_offline_replay_and_upload_limits(tmp_path: Path, mon
             dimensions=[
                 IntakeDimensionCandidate(
                     key="slot_width_mm",
-                    value_mm=78.0,
+                    value_as_written=78.0,
+                    unit_as_written="mm",
                     visual_cue="78 mm on steel ruler",
                 )
             ],
@@ -110,7 +125,7 @@ def test_extract_from_photo_offline_replay_and_upload_limits(tmp_path: Path, mon
 
     out = extract_from_photo(tmp_path / "does_not_need_to_exist.jpg", replay_path=replay_file)
     assert out.part_type == "cradle_shim"
-    assert out.dimensions[0].value_mm == 78.0
+    assert out.dimensions[0].value_as_written == 78.0
 
     # Without replay_path while OFFLINE_REPLAY=1 -> raises RuntimeError
     with pytest.raises(RuntimeError, match="OFFLINE_REPLAY=1"):
@@ -161,7 +176,7 @@ def test_phase0_benchmark_scorer_and_eval_intake_cli(tmp_path: Path, capsys):
     leaky_raw["cradle_shim_desk_01"]["obscured"]["dimensions"].append(
         {
             "key": "insertion_depth_mm",
-            "value_mm": 25.0,
+            "value_as_written": 25.0,
             "unit_as_written": "mm",
             "uncertainty_mm": 0.5,
             "visual_cue": "estimated from front height",
@@ -228,8 +243,8 @@ def test_paired_trial_report_flags_coupon_pass_full_part_fail_discrepancy(tmp_pa
             force_stdlib_cad=True,
         )
 
-        # Full shim fails to withdraw easily by hand -> discrepancy flagged!
-        full_trial = PrintTrialRecord(
+        # 1. Matched-condition failure: PLA coupon PASS -> PLA full shim NEEDS_ADJUSTMENT
+        full_trial_matched = PrintTrialRecord(
             id="trl_f_adj",
             part_build_id=promoted.build_id,
             artifact_role="full_part",
@@ -245,7 +260,26 @@ def test_paired_trial_report_flags_coupon_pass_full_part_fail_discrepancy(tmp_pa
             verdict="NEEDS_ADJUSTMENT",
             notes="Binds laterally at full width despite passing 18 mm coupon.",
         )
-        record_print_trial(conn, full_trial)
+        record_print_trial(conn, full_trial_matched)
+
+        # 2. Actual print-condition drift: operator prints promoted PLA shim in PETG + on_edge and it fails
+        full_trial_petg = PrintTrialRecord(
+            id="trl_f_petg",
+            part_build_id=promoted.build_id,
+            artifact_role="full_part",
+            variant_label="full_shim",
+            printer_profile_id=PROFILE.id,
+            material="PETG",
+            print_orientation="on_edge",
+            slicer_profile=PROFILE.slicer_profile,
+            slicer_estimate_seconds=1500,
+            seats_fully=False,
+            play_removed=False,
+            removable_by_hand=False,
+            verdict="FAIL",
+            notes="Printed in PETG on_edge instead of PLA flat_front.",
+        )
+        record_print_trial(conn, full_trial_petg)
 
         log_unsupported_request(
             conn,
@@ -256,9 +290,23 @@ def test_paired_trial_report_flags_coupon_pass_full_part_fail_discrepancy(tmp_pa
         )
         report = paired_trial_report(conn)
         assert report["coupon_to_full_part_discrepancies"] == 1
-        assert report["paired_outcomes"][0]["coupon_passed_full_part_failed"] is True
-        assert report["paired_outcomes"][0]["source_coupon_trial_id"] == "trl_c_pass"
+        assert report["mismatched_condition_failures"] == 1
+        assert report["total_failed_full_part_after_coupon_pass"] == 2
         assert report["unsupported_request_counts"] == {"d_shaft_knob": 1}
+
+        by_tid = {p["full_part_trial_id"]: p for p in report["paired_outcomes"]}
+        assert by_tid["trl_f_adj"]["matched_condition_discrepancy"] is True
+        assert by_tid["trl_f_adj"]["mismatched_condition_failure"] is False
+        assert by_tid["trl_f_adj"]["recorded_trial_condition_mismatches"] == []
+
+        petg_row = by_tid["trl_f_petg"]
+        assert petg_row["coupon_passed_full_part_failed"] is True
+        assert petg_row["matched_condition_discrepancy"] is False
+        assert petg_row["mismatched_condition_failure"] is True
+        assert petg_row["promotion_print_condition_mismatches"] == []
+        joined_diffs = " ".join(petg_row["recorded_trial_condition_mismatches"])
+        assert "material" in joined_diffs and "PLA" in joined_diffs and "PETG" in joined_diffs
+        assert "print_orientation" in joined_diffs and "on_edge" in joined_diffs
     finally:
         conn.close()
 
@@ -266,3 +314,4 @@ def test_paired_trial_report_flags_coupon_pass_full_part_fail_discrepancy(tmp_pa
     assert rc == 0
     cli_report = json.loads(capsys.readouterr().out)
     assert cli_report["coupon_to_full_part_discrepancies"] == 1
+    assert cli_report["mismatched_condition_failures"] == 1

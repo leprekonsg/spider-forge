@@ -410,3 +410,63 @@ def test_plan_shim_cli_handles_missing_cutout_cleanly(capsys):
     )
     assert rc == 1
     assert "ERROR:" in capsys.readouterr().err
+
+
+def test_promote_coupon_withholds_ready_when_source_coupon_gate_failed(tmp_path: Path):
+    """Even if a physical trial says PASS, a coupon whose own CAD gate failed must NOT grant READY_FROM_COUPON."""
+    from spider_forge.db import connect, record_print_trial, save_part_build
+    from spider_forge.schemas import PrintTrialRecord
+    from spider_forge.templates.cradle_shim import build_full_shim_from_trial
+
+    inp = CradleShimInput(
+        usable_opening_mm=17.0,
+        opening_u_mm=0.5,
+        device_thickness_mm=11.4,
+        device_u_mm=0.3,
+        slot_width_mm=78.0,
+        insertion_depth_mm=28.0,
+    )
+    manifest = build_cradle_shim_bundle(
+        inp, PROFILE, POLICY, tmp_path / "coupons", coupons_only=True, force_stdlib_cad=True
+    )
+    # Mark the selected coupon artifact as having failed its own CAD gate
+    target_art = next(a for a in manifest.artifacts if a.label == "coupon_looser_0p4mm")
+    target_art.gate_report.passed = False
+    target_art.gate_report.failure_reasons = ["mesh:not_watertight"]
+    manifest.all_gates_passed = False
+
+    conn = connect(tmp_path / "forge.db")
+    try:
+        save_part_build(conn, manifest)
+        record_print_trial(
+            conn,
+            PrintTrialRecord(
+                id="trl_gate_failed_coupon",
+                part_build_id=manifest.build_id,
+                artifact_role="coupon",
+                variant_label="looser_0p4mm",
+                printer_profile_id=PROFILE.id,
+                material=PROFILE.material,
+                print_orientation="flat_front",
+                slicer_profile=PROFILE.slicer_profile,
+                seats_fully=True,
+                play_removed=True,
+                removable_by_hand=True,
+                verdict="PASS",
+            ),
+        )
+        promoted = build_full_shim_from_trial(
+            conn,
+            trial_id="trl_gate_failed_coupon",
+            out_dir=tmp_path / "promoted_from_failed_gate",
+            policy=POLICY,
+            force_stdlib_cad=True,
+        )
+        assert promoted.all_gates_passed is True
+        assert promoted.fit_readiness == "COUPON_REQUIRED"
+        assert any(
+            "source_coupon_gate_failed" in m and "mesh:not_watertight" in m
+            for m in promoted.geometry_mismatches
+        )
+    finally:
+        conn.close()

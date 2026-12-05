@@ -536,11 +536,40 @@ def latest_valid_evidence_mm(
     return (float(val) if val is not None else None), row["stated_uncertainty_mm"], row["id"]
 
 
+def _compare_recorded_trials(
+    coupon_trial: PrintTrialRecord,
+    full_trial: PrintTrialRecord,
+) -> list[str]:
+    """Compare actual recorded print conditions between a coupon trial and a full-part trial."""
+    diffs: list[str] = []
+    if coupon_trial.printer_profile_id.strip() != full_trial.printer_profile_id.strip():
+        diffs.append(
+            f"printer_profile_id: coupon='{coupon_trial.printer_profile_id}' "
+            f"vs full_part='{full_trial.printer_profile_id}'"
+        )
+    if coupon_trial.material.strip().lower() != full_trial.material.strip().lower():
+        diffs.append(
+            f"material: coupon='{coupon_trial.material}' vs full_part='{full_trial.material}'"
+        )
+    if coupon_trial.print_orientation.strip().lower() != full_trial.print_orientation.strip().lower():
+        diffs.append(
+            f"print_orientation: coupon='{coupon_trial.print_orientation}' "
+            f"vs full_part='{full_trial.print_orientation}'"
+        )
+    if coupon_trial.slicer_profile.strip().lower() != full_trial.slicer_profile.strip().lower():
+        diffs.append(
+            f"slicer_profile: coupon='{coupon_trial.slicer_profile}' "
+            f"vs full_part='{full_trial.slicer_profile}'"
+        )
+    return diffs
+
+
 def paired_trial_report(conn: sqlite3.Connection) -> dict:
     """Summarize coupon vs. promoted full-part fit outcomes and template demand.
 
-    Explicitly flags any discrepancy where a coupon passed (`PASS`) but the
-    promoted full part failed (`FAIL` or `NEEDS_ADJUSTMENT`).
+    Compares actual recorded print conditions between the source coupon trial
+    and the full-part trial, distinguishing matched-condition coupon-to-part
+    discrepancies from failures where print conditions or geometry changed.
     """
     trials = list_print_trials(conn)
     trials_by_id = {t.id: t for t in trials}
@@ -563,20 +592,38 @@ def paired_trial_report(conn: sqlite3.Connection) -> dict:
         }
 
     paired_outcomes: list[dict] = []
-    discrepancy_count = 0
+    matched_discrepancy_count = 0
+    mismatched_failure_count = 0
+    total_failed_after_coupon_pass = 0
+
     for trial in trials:
         if trial.artifact_role != "full_part":
             continue
         b_info = builds_by_id.get(trial.part_build_id, {})
         src_coupon_id = b_info.get("source_coupon_trial_id")
         src_coupon = trials_by_id.get(src_coupon_id) if src_coupon_id else None
-        discrepancy = bool(
+        recorded_diffs = (
+            _compare_recorded_trials(src_coupon, trial) if src_coupon is not None else []
+        )
+        promo_diffs = list(b_info.get("print_condition_mismatches", []))
+        geom_diffs = list(b_info.get("geometry_mismatches", []))
+        any_condition_or_geom_change = bool(recorded_diffs or promo_diffs or geom_diffs)
+
+        failed_after_pass = bool(
             src_coupon is not None
             and src_coupon.verdict == "PASS"
             and trial.verdict != "PASS"
         )
-        if discrepancy:
-            discrepancy_count += 1
+        matched_discrepancy = failed_after_pass and (not any_condition_or_geom_change)
+        mismatched_failure = failed_after_pass and any_condition_or_geom_change
+
+        if failed_after_pass:
+            total_failed_after_coupon_pass += 1
+        if matched_discrepancy:
+            matched_discrepancy_count += 1
+        if mismatched_failure:
+            mismatched_failure_count += 1
+
         paired_outcomes.append(
             {
                 "full_part_trial_id": trial.id,
@@ -590,9 +637,12 @@ def paired_trial_report(conn: sqlite3.Connection) -> dict:
                 "source_coupon_trial_id": src_coupon_id,
                 "source_coupon_variant": src_coupon.variant_label if src_coupon else None,
                 "source_coupon_verdict": src_coupon.verdict if src_coupon else None,
-                "coupon_passed_full_part_failed": discrepancy,
-                "print_condition_mismatches": b_info.get("print_condition_mismatches", []),
-                "geometry_mismatches": b_info.get("geometry_mismatches", []),
+                "coupon_passed_full_part_failed": failed_after_pass,
+                "matched_condition_discrepancy": matched_discrepancy,
+                "mismatched_condition_failure": mismatched_failure,
+                "recorded_trial_condition_mismatches": recorded_diffs,
+                "promotion_print_condition_mismatches": promo_diffs,
+                "geometry_mismatches": geom_diffs,
             }
         )
 
@@ -606,7 +656,9 @@ def paired_trial_report(conn: sqlite3.Connection) -> dict:
         "total_coupon_trials": sum(1 for t in trials if t.artifact_role == "coupon"),
         "total_full_part_trials": sum(1 for t in trials if t.artifact_role == "full_part"),
         "legacy_inconsistent_trials": [t.id for t in trials if t.legacy_unvalidated],
-        "coupon_to_full_part_discrepancies": discrepancy_count,
+        "coupon_to_full_part_discrepancies": matched_discrepancy_count,
+        "mismatched_condition_failures": mismatched_failure_count,
+        "total_failed_full_part_after_coupon_pass": total_failed_after_coupon_pass,
         "paired_outcomes": paired_outcomes,
         "unsupported_request_counts": {r["part_type"]: int(r["cnt"]) for r in unsupported_rows},
     }
