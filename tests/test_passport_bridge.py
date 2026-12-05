@@ -169,3 +169,22 @@ def test_phase0_twelve_case_benchmark_pack_scores_perfect_abstention_and_routing
     assert summary["followup_question_recall"] == 1.0
     assert summary["visible_dimension_mae_mm"] is not None
     assert summary["visible_dimension_mae_mm"] < 0.05
+
+
+def test_phase0_real_pilot_photos_are_valid_and_attributed():
+    from spider_forge.benchmark import load_cases
+    from spider_forge.intake import validate_photo_bytes
+
+    cases = load_cases(REPO_ROOT / "benchmarks" / "phase0_real_pilot_cases.json")
+    sources_md = (REPO_ROOT / "benchmarks" / "SOURCES.md").read_text(encoding="utf-8")
+    assert len(cases) == 10
+
+    checked = 0
+    for case in cases:
+        for pair in case.photo_pairs:
+            img_path = REPO_ROOT / "benchmarks" / pair.image_ref
+            assert img_path.is_file(), f"Missing pilot photo: {img_path}"
+            validate_photo_bytes(img_path.read_bytes(), "image/jpeg")
+            assert pair.image_ref in sources_md, f"Missing attribution in SOURCES.md for {pair.image_ref}"
+            checked += 1
+    assert checked == 12

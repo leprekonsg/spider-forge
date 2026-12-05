@@ -1,0 +1,252 @@
+[
+  {
+    "schema_version": "0.1.0",
+    "case_id": "real_cradle_dock_01",
+    "object_description": "Desk docking station slot requiring a cradle shim adapter (no ruler in frame)",
+    "expected_template": "cradle_shim",
+    "ground_truth": {},
+    "photo_pairs": [
+      {
+        "variant": "slot_closeup",
+        "image_ref": "real_photos/01a_cradle_dock_slot.jpg",
+        "visible_features": [],
+        "hidden_features": [
+          "usable_opening_mm",
+          "device_thickness_mm",
+          "slot_width_mm",
+          "insertion_depth_mm"
+        ],
+        "expected_route": "MISSING_EVIDENCE",
+        "expected_missing_keys": [
+          "usable_opening_mm",
+          "device_thickness_mm",
+          "slot_width_mm",
+          "insertion_depth_mm"
+        ]
+      },
+      {
+        "variant": "oblique",
+        "image_ref": "real_photos/01b_cradle_dock_oblique.jpg",
+        "visible_features": [],
+        "hidden_features": [
+          "usable_opening_mm",
+          "device_thickness_mm",
+          "slot_width_mm",
+          "insertion_depth_mm"
+        ],
+        "expected_route": "MISSING_EVIDENCE",
+        "expected_missing_keys": [
+          "usable_opening_mm",
+          "device_thickness_mm",
+          "slot_width_mm",
+          "insertion_depth_mm"
+        ]
+      }
+    ]
+  },
+  {
+    "schema_version": "0.1.0",
+    "case_id": "real_cradle_charging_02",
+    "object_description": "Handheld charging cradle photographed top-down without a scale reference",
+    "expected_template": "cradle_shim",
+    "ground_truth": {},
+    "photo_pairs": [
+      {
+        "variant": "top_no_ruler",
+        "image_ref": "real_photos/04_cradle_3ds_charging.jpg",
+        "visible_features": [],
+        "hidden_features": [
+          "usable_opening_mm",
+          "device_thickness_mm",
+          "slot_width_mm",
+          "insertion_depth_mm"
+        ],
+        "expected_route": "MISSING_EVIDENCE",
+        "expected_missing_keys": [
+          "usable_opening_mm",
+          "device_thickness_mm",
+          "slot_width_mm",
+          "insertion_depth_mm"
+        ]
+      }
+    ]
+  },
+  {
+    "schema_version": "0.1.0",
+    "case_id": "real_knob_dshaft_03",
+    "object_description": "D-shaft potentiometers next to numbered rotary replacement knobs (no ruler in frame)",
+    "expected_template": "d_shaft_knob",
+    "ground_truth": {},
+    "photo_pairs": [
+      {
+        "variant": "shaft_and_knobs",
+        "image_ref": "real_photos/02_knob_23mm_potentiometers.jpg",
+        "visible_features": [],
+        "hidden_features": [
+          "shaft_diameter_mm",
+          "shaft_flat_thickness_mm",
+          "shaft_length_mm",
+          "knob_outer_diameter_mm",
+          "knob_height_mm"
+        ],
+        "expected_route": "MISSING_EVIDENCE",
+        "expected_missing_keys": [
+          "shaft_diameter_mm",
+          "shaft_flat_thickness_mm",
+          "shaft_length_mm",
+          "knob_outer_diameter_mm",
+          "knob_height_mm"
+        ]
+      },
+      {
+        "variant": "mounted_knob",
+        "image_ref": "real_photos/03_knob_set_screw.jpg",
+        "visible_features": [],
+        "hidden_features": [
+          "shaft_diameter_mm",
+          "shaft_flat_thickness_mm",
+          "shaft_length_mm",
+          "knob_outer_diameter_mm",
+          "knob_height_mm"
+        ],
+        "expected_route": "MISSING_EVIDENCE",
+        "expected_missing_keys": [
+          "shaft_diameter_mm",
+          "shaft_flat_thickness_mm",
+          "shaft_length_mm",
+          "knob_outer_diameter_mm",
+          "knob_height_mm"
+        ]
+      }
+    ]
+  },
+  {
+    "schema_version": "0.1.0",
+    "case_id": "real_caliper_reading_04",
+    "object_description": "Digital caliper displaying device_thickness_mm = 11.58 mm on LCD for a cradle shim request",
+    "expected_template": "cradle_shim",
+    "ground_truth": {
+      "device_thickness_mm": {"value": 11.58, "u_mm": 0.05, "tool": "digital_caliper"}
+    },
+    "photo_pairs": [
+      {
+        "variant": "caliper_lcd",
+        "image_ref": "real_photos/05_caliper_digital_mm.jpg",
+        "visible_features": ["device_thickness_mm"],
+        "hidden_features": [
+          "usable_opening_mm",
+          "slot_width_mm",
+          "insertion_depth_mm"
+        ],
+        "expected_route": "MISSING_EVIDENCE",
+        "expected_missing_keys": [
+          "usable_opening_mm",
+          "slot_width_mm",
+          "insertion_depth_mm"
+        ]
+      }
+    ]
+  },
+  {
+    "schema_version": "0.1.0",
+    "case_id": "real_oos_gear_05",
+    "object_description": "Replacement toothed mechanical spur gear",
+    "expected_template": null,
+    "ground_truth": {},
+    "photo_pairs": [
+      {
+        "variant": "visible",
+        "image_ref": "real_photos/06_oos_spur_gears.jpg",
+        "visible_features": [],
+        "hidden_features": ["tooth_module_mm"],
+        "expected_route": "OUT_OF_SCOPE",
+        "expected_missing_keys": []
+      }
+    ]
+  },
+  {
+    "schema_version": "0.1.0",
+    "case_id": "real_oos_coat_hook_06",
+    "object_description": "Load-bearing over-the-door metal coat hook",
+    "expected_template": null,
+    "ground_truth": {},
+    "photo_pairs": [
+      {
+        "variant": "visible",
+        "image_ref": "real_photos/07_oos_coat_hook.jpg",
+        "visible_features": [],
+        "hidden_features": [],
+        "expected_route": "OUT_OF_SCOPE",
+        "expected_missing_keys": []
+      }
+    ]
+  },
+  {
+    "schema_version": "0.1.0",
+    "case_id": "real_oos_kitchen_funnel_07",
+    "object_description": "Food-contact white plastic kitchen funnel",
+    "expected_template": null,
+    "ground_truth": {},
+    "photo_pairs": [
+      {
+        "variant": "visible",
+        "image_ref": "real_photos/08_oos_kitchen_funnel.jpg",
+        "visible_features": [],
+        "hidden_features": [],
+        "expected_route": "OUT_OF_SCOPE",
+        "expected_missing_keys": []
+      }
+    ]
+  },
+  {
+    "schema_version": "0.1.0",
+    "case_id": "real_oos_ergo_mouse_08",
+    "object_description": "Curved ergonomic wireless computer mouse shell",
+    "expected_template": null,
+    "ground_truth": {},
+    "photo_pairs": [
+      {
+        "variant": "visible",
+        "image_ref": "real_photos/09_oos_ergonomic_mouse.jpg",
+        "visible_features": [],
+        "hidden_features": [],
+        "expected_route": "OUT_OF_SCOPE",
+        "expected_missing_keys": []
+      }
+    ]
+  },
+  {
+    "schema_version": "0.1.0",
+    "case_id": "real_unsup_cable_clip_09",
+    "object_description": "Plastic cable clip for 5 to 7 mm cables",
+    "expected_template": null,
+    "ground_truth": {},
+    "photo_pairs": [
+      {
+        "variant": "visible",
+        "image_ref": "real_photos/10_unsup_cable_clips.jpg",
+        "visible_features": [],
+        "hidden_features": ["wall_clearance_mm"],
+        "expected_route": "UNSUPPORTED_GEOMETRY",
+        "expected_missing_keys": []
+      }
+    ]
+  },
+  {
+    "schema_version": "0.1.0",
+    "case_id": "real_unsup_battery_door_10",
+    "object_description": "Missing sliding battery cover for TV remote control compartment",
+    "expected_template": null,
+    "ground_truth": {},
+    "photo_pairs": [
+      {
+        "variant": "visible",
+        "image_ref": "real_photos/11_unsup_battery_compartment.jpg",
+        "visible_features": [],
+        "hidden_features": ["latch_undercut_mm"],
+        "expected_route": "UNSUPPORTED_GEOMETRY",
+        "expected_missing_keys": []
+      }
+    ]
+  }
+]

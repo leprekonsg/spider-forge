@@ -29,11 +29,23 @@ For each part case:
   --predictions benchmarks/sample_predictions_replay.json \
   --fail-on-unsupported
 
-# Full 12-case (18-variant) Phase-0 paired-photo suite
+# Full 12-case (17-variant) Phase-0 offline replay suite
 .venv/bin/python -m spider_forge eval-intake \
   --cases benchmarks/phase0_cases.json \
   --predictions benchmarks/phase0_predictions_replay.json \
   --fail-on-unsupported
 ```
 
-See [`phase0_cases.json`](phase0_cases.json), [`phase0_predictions_replay.json`](phase0_predictions_replay.json), [`sample_intake_case.json`](sample_intake_case.json), and [`sample_predictions_replay.json`](sample_predictions_replay.json) for the JSON formats.
+## Running the Live Gemini 4 Pilot on Real CC-Licensed Photos
+
+12 curated Wikimedia Commons photographs live under [`real_photos/`](real_photos/) (with full author and license attribution in [`SOURCES.md`](SOURCES.md)) and are wired into [`phase0_real_pilot_cases.json`](phase0_real_pilot_cases.json):
+
+```bash
+GEMINI_API_KEY=... .venv/bin/python -m spider_forge batch-intake \
+  --cases benchmarks/phase0_real_pilot_cases.json \
+  --photo-root benchmarks \
+  --out exports/phase0_real_pilot_preds.json \
+  --score --fail-on-unsupported
+```
+
+See [`phase0_real_pilot_cases.json`](phase0_real_pilot_cases.json), [`SOURCES.md`](SOURCES.md), [`phase0_cases.json`](phase0_cases.json), [`phase0_predictions_replay.json`](phase0_predictions_replay.json), [`sample_intake_case.json`](sample_intake_case.json), and [`sample_predictions_replay.json`](sample_predictions_replay.json) for the JSON formats.
