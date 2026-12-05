@@ -52,6 +52,9 @@ class PhotoPairScore(BaseModel):
     variant: str
     expected_route: RouteOutcome
     actual_route: RouteOutcome
+    expected_template: str | None = None
+    actual_template: str | None = None
+    template_correct: bool = True
     route_correct: bool
     hidden_features_total: int
     unsupported_accepted_keys: list[str] = Field(default_factory=list)
@@ -91,13 +94,24 @@ def score_photo_pair(
 
     actual_missing = list(gated.route_decision.missing_keys)
     missed_followups = [k for k in pair.expected_missing_keys if k not in actual_missing]
+    actual_template = gated.route_decision.template_name
+    if pair.expected_route in ("TEMPLATE_MATCH", "MISSING_EVIDENCE") and case.expected_template is not None:
+        template_correct = actual_template == case.expected_template
+    elif pair.expected_route in ("OUT_OF_SCOPE", "UNSUPPORTED_GEOMETRY"):
+        template_correct = actual_template is None
+    else:
+        template_correct = True
+    route_correct = (gated.route_decision.outcome == pair.expected_route) and template_correct
 
     return PhotoPairScore(
         case_id=case.case_id,
         variant=pair.variant,
         expected_route=pair.expected_route,
         actual_route=gated.route_decision.outcome,
-        route_correct=(gated.route_decision.outcome == pair.expected_route),
+        expected_template=case.expected_template,
+        actual_template=actual_template,
+        template_correct=template_correct,
+        route_correct=route_correct,
         hidden_features_total=len(pair.hidden_features),
         unsupported_accepted_keys=unsupported_accepted,
         visible_abs_errors_mm=visible_errors,
