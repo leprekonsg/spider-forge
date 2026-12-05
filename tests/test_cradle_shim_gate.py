@@ -316,3 +316,82 @@ def test_cli_end_to_end_coupon_trial_promotes_exact_thickness_to_full_shim(tmp_p
     )
     assert rc_bad_promote == 1
     assert "only a 'coupon' trial" in capsys.readouterr().err
+
+
+def test_promote_coupon_withholds_ready_on_print_condition_mismatch(tmp_path: Path, capsys):
+    """A coupon tested under PETG + on_edge must NOT grant READY_FROM_COUPON for PLA + flat_front."""
+    coupon_dir = tmp_path / "coupons"
+    db_path = tmp_path / "forge.db"
+
+    rc_build = cli_main(
+        [
+            "build-shim",
+            "--opening-mm", "17.0", "--opening-u-mm", "0.5",
+            "--device-thickness-mm", "11.4", "--device-u-mm", "0.3",
+            "--slot-width-mm", "78.0", "--slot-width-u-mm", "0.5",
+            "--insertion-depth-mm", "28.0", "--insertion-depth-u-mm", "0.5",
+            "--coupons-only",
+            "--out-dir", str(coupon_dir),
+            "--db", str(db_path),
+        ]
+    )
+    assert rc_build == 0
+    build_id = json.loads(capsys.readouterr().out)["build_id"]
+
+    # Record a PASS coupon trial under DIFFERENT print conditions (PETG + on_edge + different slicer)
+    rc_trial = cli_main(
+        [
+            "record-trial",
+            "--db", str(db_path),
+            "--build-id", build_id,
+            "--role", "coupon",
+            "--variant", "looser_0p4mm",
+            "--material", "PETG",
+            "--orientation", "on_edge",
+            "--slicer-profile", "0.16mm_quality",
+            "--seats-fully",
+            "--play-removed",
+            "--removable-by-hand",
+        ]
+    )
+    assert rc_trial == 0
+    trial_id = json.loads(capsys.readouterr().out)["id"]
+
+    # Promote with default full-part settings (PLA / flat_front / 0.20mm_standard) -> MUST withhold READY_FROM_COUPON
+    rc_mismatch = cli_main(
+        [
+            "promote-coupon",
+            "--db", str(db_path),
+            "--trial-id", trial_id,
+            "--out-dir", str(tmp_path / "promoted_mismatch"),
+        ]
+    )
+    assert rc_mismatch == 0
+    cap = capsys.readouterr()
+    mismatched_manifest = json.loads(cap.out)
+    assert mismatched_manifest["all_gates_passed"] is True
+    assert mismatched_manifest["artifacts"][0]["shim_thickness_mm"] == 4.8
+    assert mismatched_manifest["fit_readiness"] == "COUPON_REQUIRED"
+    assert len(mismatched_manifest["print_condition_mismatches"]) == 3
+    joined = " ".join(mismatched_manifest["print_condition_mismatches"])
+    assert "material" in joined and "PETG" in joined and "PLA" in joined
+    assert "print_orientation" in joined and "on_edge" in joined and "flat_front" in joined
+    assert "slicer_profile" in joined and "0.16mm_quality" in joined
+    assert "print_condition_mismatches" in cap.err
+
+    # Promoting when intended full-part settings MATCH the trial grants READY_FROM_COUPON
+    rc_matched = cli_main(
+        [
+            "promote-coupon",
+            "--db", str(db_path),
+            "--trial-id", trial_id,
+            "--out-dir", str(tmp_path / "promoted_matched"),
+            "--material", "PETG",
+            "--orientation", "on_edge",
+            "--slicer-profile", "0.16mm_quality",
+        ]
+    )
+    assert rc_matched == 0
+    matched_manifest = json.loads(capsys.readouterr().out)
+    assert matched_manifest["print_condition_mismatches"] == []
+    assert matched_manifest["fit_readiness"] == "READY_FROM_COUPON"

@@ -250,9 +250,75 @@ class BuildManifest(BaseModel):
     evidence_ids: list[str] = Field(default_factory=list)
     source_coupon_trial_id: str | None = None
     selected_coupon_variant: str | None = None
+    intended_print_orientation: str = "flat_front"
+    print_condition_mismatches: list[str] = Field(default_factory=list)
     all_gates_passed: bool
     fit_readiness: FitReadiness
     next_step: str
+
+
+def upgrade_manifest_dict(raw: dict) -> dict:
+    """Upgrade a pre-v0.2.0 manifest JSON dict (e.g. from commit 3684f61) to current schema."""
+    data = dict(raw)
+    plan = dict(data.get("clearance_plan") or {})
+    inputs = data.get("inputs") or {}
+    profile = data.get("printer_profile") or {}
+    u_print = float(profile.get("u_print_mm", 0.2))
+
+    # Backfill v0.1.0 lateral clearance fields from stored inputs + shim_width_mm
+    if "lateral_clearance_nom_mm" not in plan and "shim_width_mm" in plan:
+        slot_w = float(inputs.get("slot_width_mm", plan["shim_width_mm"]))
+        slot_w_u = float(inputs.get("slot_width_u_mm", 0.5))
+        shim_w = float(plan["shim_width_mm"])
+        lat_nom = round(slot_w - shim_w, 6)
+        lat_min = round((slot_w - slot_w_u) - (shim_w + u_print), 6)
+        lat_max = round((slot_w + slot_w_u) - (shim_w - u_print), 6)
+        plan["lateral_clearance_nom_mm"] = lat_nom
+        plan["lateral_clearance_min_mm"] = lat_min
+        plan["lateral_clearance_max_mm"] = lat_max
+        plan["lateral_binding_risk"] = lat_min < 0.2
+
+    # Backfill v0.1.0 insertion-depth margin fields from stored inputs + shim_height_mm
+    if "depth_margin_nom_mm" not in plan and "shim_height_mm" in plan:
+        ins_d = float(inputs.get("insertion_depth_mm", plan["shim_height_mm"]))
+        ins_d_u = float(inputs.get("insertion_depth_u_mm", 0.5))
+        shim_h = float(plan["shim_height_mm"])
+        dm_nom = round(ins_d - shim_h, 6)
+        dm_min = round((ins_d - ins_d_u) - (shim_h + u_print), 6)
+        dm_max = round((ins_d + ins_d_u) - (shim_h - u_print), 6)
+        plan["depth_margin_nom_mm"] = dm_nom
+        plan["depth_margin_min_mm"] = dm_min
+        plan["depth_margin_max_mm"] = dm_max
+        plan["depth_bottoming_risk"] = dm_min < 0.0
+
+    data["clearance_plan"] = plan
+
+    if "intended_print_orientation" not in data:
+        claim = plan.get("coupon_claim") or {}
+        data["intended_print_orientation"] = claim.get("print_orientation", "flat_front")
+
+    if "fit_readiness" not in data:
+        all_passed = bool(data.get("all_gates_passed", False))
+        any_risk = bool(
+            plan.get("binding_risk", False)
+            or plan.get("lateral_binding_risk", False)
+            or plan.get("depth_bottoming_risk", False)
+        )
+        if not all_passed:
+            data["fit_readiness"] = "BLOCKED"
+        elif any_risk:
+            data["fit_readiness"] = "COUPON_REQUIRED"
+        else:
+            data["fit_readiness"] = "READY_WORST_CASE_CLEAR"
+
+    if "next_step" not in data:
+        data["next_step"] = (
+            "Loaded pre-upgrade manifest (v0.1.0); verify coupon fit before printing full_shim."
+            if data["fit_readiness"] == "COUPON_REQUIRED"
+            else "Loaded pre-upgrade manifest (v0.1.0)."
+        )
+
+    return data
 
 
 def derive_trial_verdict(

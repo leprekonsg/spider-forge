@@ -42,6 +42,12 @@ def _print_manifest_summary(manifest: BuildManifest) -> None:
         f"| lateral_L_min={p.lateral_clearance_min_mm:.2f} mm | depth_margin_min={p.depth_margin_min_mm:.2f} mm",
         file=sys.stderr,
     )
+    if manifest.print_condition_mismatches:
+        print(
+            "[spider-forge] WARNING print_condition_mismatches: "
+            + "; ".join(manifest.print_condition_mismatches),
+            file=sys.stderr,
+        )
     print(f"[spider-forge] next: {manifest.next_step}", file=sys.stderr)
 
 
@@ -140,11 +146,28 @@ def _cmd_promote_coupon(args: argparse.Namespace) -> int:
     policy = load_contract()
     conn = connect(args.db)
     try:
+        intended_profile = None
+        if any(
+            x is not None
+            for x in (args.printer_profile_id, args.material, args.slicer_profile)
+        ):
+            base = default_printer_profile(policy)
+            updates = {}
+            if args.printer_profile_id is not None:
+                updates["id"] = args.printer_profile_id
+            if args.material is not None:
+                updates["material"] = args.material
+            if args.slicer_profile is not None:
+                updates["slicer_profile"] = args.slicer_profile
+            intended_profile = base.model_copy(update=updates)
+
         manifest = build_full_shim_from_trial(
             conn,
             trial_id=args.trial_id,
             out_dir=args.out_dir,
             policy=policy,
+            intended_profile=intended_profile,
+            intended_orientation=args.orientation,
         )
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
@@ -258,6 +281,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_promote.add_argument("--db", required=True)
     p_promote.add_argument("--trial-id", required=True)
     p_promote.add_argument("--out-dir", required=True)
+    p_promote.add_argument("--printer-profile-id", default=None)
+    p_promote.add_argument("--material", default=None)
+    p_promote.add_argument("--orientation", default=None)
+    p_promote.add_argument("--slicer-profile", default=None)
     p_promote.set_defaults(func=_cmd_promote_coupon)
 
     p_trial = sub.add_parser("record-trial", help="Log a coupon or full-part physical print trial")

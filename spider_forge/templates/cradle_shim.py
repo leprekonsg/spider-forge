@@ -409,17 +409,28 @@ def _compute_readiness(
     plan: CradleShimClearancePlan,
     source_coupon_trial_id: str | None,
     selected_coupon_variant: str | None,
+    print_condition_mismatches: list[str] | None = None,
 ) -> tuple[FitReadiness, str]:
+    mismatches = print_condition_mismatches or []
     if not all_gates_passed:
         return (
             "BLOCKED",
             "One or more deterministic CAD/mesh gates failed; inspect gate_report.failure_reasons before printing.",
         )
     if source_coupon_trial_id is not None:
+        if mismatches:
+            return (
+                "COUPON_REQUIRED",
+                f"CAD/mesh gates passed, but source coupon trial '{source_coupon_trial_id}' "
+                f"was tested under different print conditions ({'; '.join(mismatches)}). "
+                "Print and record a passing coupon under the intended full-part settings "
+                "before awarding READY_FROM_COUPON.",
+            )
         return (
             "READY_FROM_COUPON",
             f"CAD/mesh gates passed using verified coupon trial '{source_coupon_trial_id}' "
-            f"({selected_coupon_variant}, {plan.nominal_shim_thickness_mm:.2f} mm). "
+            f"({selected_coupon_variant}, {plan.nominal_shim_thickness_mm:.2f} mm) "
+            "under matching print conditions. "
             "Slice and print full_shim, then log the full_part trial in SQLite.",
         )
     if plan.binding_risk or plan.lateral_binding_risk or plan.depth_bottoming_risk:
@@ -438,6 +449,36 @@ def _compute_readiness(
         f"depth margin M_min={plan.depth_margin_min_mm:.2f} mm). "
         "Print a coupon to confirm feel or proceed directly to full_shim.",
     )
+
+
+def compare_print_conditions(
+    *,
+    trial_printer_profile_id: str,
+    trial_material: str,
+    trial_orientation: str,
+    trial_slicer_profile: str,
+    intended_profile: PrinterProfile,
+    intended_orientation: str,
+) -> list[str]:
+    """Compare recorded coupon trial print conditions against intended full-part settings."""
+    mismatches: list[str] = []
+    if trial_printer_profile_id.strip() != intended_profile.id.strip():
+        mismatches.append(
+            f"printer_profile_id: trial='{trial_printer_profile_id}' vs full_part='{intended_profile.id}'"
+        )
+    if trial_material.strip().lower() != intended_profile.material.strip().lower():
+        mismatches.append(
+            f"material: trial='{trial_material}' vs full_part='{intended_profile.material}'"
+        )
+    if trial_orientation.strip().lower() != intended_orientation.strip().lower():
+        mismatches.append(
+            f"print_orientation: trial='{trial_orientation}' vs full_part='{intended_orientation}'"
+        )
+    if trial_slicer_profile.strip().lower() != intended_profile.slicer_profile.strip().lower():
+        mismatches.append(
+            f"slicer_profile: trial='{trial_slicer_profile}' vs full_part='{intended_profile.slicer_profile}'"
+        )
+    return mismatches
 
 
 def _compile_specs(
@@ -545,13 +586,16 @@ def build_full_shim_from_trial(
     trial_id: str,
     out_dir: str | Path,
     policy: dict,
+    intended_profile: PrinterProfile | None = None,
+    intended_orientation: str | None = None,
     force_stdlib_cad: bool = False,
 ) -> BuildManifest:
     """Generate a final full shim directly from a recorded PASS coupon trial.
 
-    Carries over the winning coupon's exact shim thickness, the source build's
-    printer profile and measured inputs, and records `source_coupon_trial_id`
-    in both `manifest.json` and SQLite `part_builds`.
+    Carries over the winning coupon's exact shim thickness, compares the trial's
+    printer profile, material, orientation, and slicer profile against the
+    intended full-part settings, and withholds `READY_FROM_COUPON` (requiring a
+    matching coupon) whenever any print condition differs.
     """
     trial = get_print_trial(conn, trial_id)
     if trial is None:
@@ -589,8 +633,22 @@ def build_full_shim_from_trial(
         )
 
     winning_thickness = matching_coupon.shim_thickness_mm
-    profile = source_manifest.printer_profile
+    profile = intended_profile if intended_profile is not None else source_manifest.printer_profile
+    orientation = (
+        intended_orientation
+        if intended_orientation is not None
+        else source_manifest.intended_print_orientation
+    )
     inputs = source_manifest.inputs
+
+    mismatches = compare_print_conditions(
+        trial_printer_profile_id=trial.printer_profile_id,
+        trial_material=trial.material,
+        trial_orientation=trial.print_orientation,
+        trial_slicer_profile=trial.slicer_profile,
+        intended_profile=profile,
+        intended_orientation=orientation,
+    )
 
     plan = plan_cradle_shim(
         inputs,
@@ -617,6 +675,7 @@ def build_full_shim_from_trial(
         plan=plan,
         source_coupon_trial_id=trial.id,
         selected_coupon_variant=trial.variant_label,
+        print_condition_mismatches=mismatches,
     )
 
     build_id = f"bld_{uuid.uuid4().hex[:12]}"
@@ -638,6 +697,8 @@ def build_full_shim_from_trial(
         evidence_ids=list(inputs.evidence_ids),
         source_coupon_trial_id=trial.id,
         selected_coupon_variant=trial.variant_label,
+        intended_print_orientation=orientation,
+        print_condition_mismatches=mismatches,
         all_gates_passed=all_passed,
         fit_readiness=fit_readiness,
         next_step=next_step,

@@ -18,7 +18,14 @@ import sqlite3
 import uuid
 from pathlib import Path
 
-from spider_forge.schemas import BuildManifest, PrinterProfile, PrintTrialRecord
+from spider_forge.schemas import (
+    BuildManifest,
+    PrinterProfile,
+    PrintTrialRecord,
+    upgrade_manifest_dict,
+)
+
+CURRENT_DB_SCHEMA_VERSION = 2
 
 PASSPORT_SCHEMA = """
 CREATE TABLE IF NOT EXISTS objects (
@@ -145,6 +152,36 @@ CREATE TABLE IF NOT EXISTS unsupported_requests (
 """
 
 
+def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
+    return {str(r["name"]) for r in rows}
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    """Apply idempotent versioned schema migrations for existing forge.db files."""
+    version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+
+    # Migration 1 -> 2 (also handles unversioned v0 databases from commit 3684f61)
+    if version < 2:
+        with conn:
+            pb_cols = _table_columns(conn, "part_builds")
+            if pb_cols and "source_coupon_trial_id" not in pb_cols:
+                conn.execute("ALTER TABLE part_builds ADD COLUMN source_coupon_trial_id TEXT")
+
+            pt_cols = _table_columns(conn, "print_trials")
+            if pt_cols and "verdict_override_reason" not in pt_cols:
+                conn.execute(
+                    "ALTER TABLE print_trials ADD COLUMN verdict_override_reason TEXT NOT NULL DEFAULT ''"
+                )
+
+            conn.execute(f"PRAGMA user_version = {CURRENT_DB_SCHEMA_VERSION}")
+            conn.execute(
+                "INSERT INTO meta (k, v) VALUES ('forge_db_schema_version', ?) "
+                "ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+                (json.dumps(CURRENT_DB_SCHEMA_VERSION),),
+            )
+
+
 def connect(db_path: str | Path) -> sqlite3.Connection:
     path = Path(db_path)
     if str(path) != ":memory:":
@@ -154,6 +191,7 @@ def connect(db_path: str | Path) -> sqlite3.Connection:
     conn.execute("PRAGMA foreign_keys = ON")
     conn.executescript(PASSPORT_SCHEMA)
     conn.executescript(FORGE_SCHEMA)
+    _migrate(conn)
     return conn
 
 
@@ -267,7 +305,8 @@ def get_part_build(conn: sqlite3.Connection, build_id: str) -> BuildManifest | N
     ).fetchone()
     if row is None:
         return None
-    return BuildManifest.model_validate_json(row["manifest_json"])
+    raw = json.loads(row["manifest_json"])
+    return BuildManifest.model_validate(upgrade_manifest_dict(raw))
 
 
 def _validate_trial_against_manifest(
