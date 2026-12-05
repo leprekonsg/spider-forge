@@ -14,6 +14,9 @@ __pycache__/
 .agents/
 skills-lock.json
 exports/
+.impeccable/review/
+.impeccable/mocks/
+.impeccable/build/
 dist/
 build/
 *.egg-info/

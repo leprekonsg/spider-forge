@@ -3,120 +3,326 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Spider Forge — Verified Parametric CAD Workbench</title>
+  <title>Spider Forge — Parametric CAD Metrology Workbench</title>
+  <link rel="preload" href="/static/fonts/ibm-plex-sans-400.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="/static/fonts/ibm-plex-sans-600.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="/static/fonts/ibm-plex-mono-500.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
   <header class="topbar">
-    <div class="brand">
-      <h1>Spider Forge</h1>
-      <span class="subtitle">Verified Parametric CAD Workbench</span>
+    <div class="topbar-left">
+      <div class="brand-mark" aria-hidden="true">
+        <svg width="20" height="20" viewBox="0 0 20 20" fill="none">
+          <rect x="2" y="2" width="16" height="16" rx="2" stroke="currentColor" stroke-width="1.6"/>
+          <path d="M6 14L14 6M6 6H14V14" stroke="currentColor" stroke-width="1.6" stroke-linecap="square"/>
+        </svg>
+      </div>
+      <h1 class="brand-title">Spider Forge</h1>
+      <nav class="primary-nav" aria-label="Workspace views">
+        <button id="nav-workbench" class="nav-btn active" type="button" data-view="workbench">
+          Workbench
+        </button>
+        <button id="nav-history" class="nav-btn" type="button" data-view="history">
+          <span>Fit History &amp; Trials</span>
+          <span id="history-count" class="nav-count">0</span>
+        </button>
+      </nav>
     </div>
-    <div id="printer-pill" class="pill">Loading printer profile...</div>
+    <div id="printer-pill" class="printer-meta" title="Active calibrated printer profile">
+      Loading printer profile...
+    </div>
   </header>
 
-  <main class="layout">
-    <section class="panel controls-panel">
-      <div class="tabs" role="tablist">
-        <button id="tab-shim" class="tab active" type="button" data-template="cradle_shim">
-          Cradle Shim (C = G - S)
-        </button>
-        <button id="tab-knob" class="tab" type="button" data-template="d_shaft_knob">
-          D-Shaft Knob (C = B - D)
-        </button>
-      </div>
+  <nav class="workflow-rail" aria-label="Verification workflow stages">
+    <div class="workflow-inner">
+      <button id="step-1" class="stage-step active" type="button" data-stage="1">
+        <span class="stage-index">1</span>
+        <span class="stage-copy">
+          <span class="stage-title">Measure &amp; Plan</span>
+          <span id="step-1-sub" class="stage-sub">Compute signed clearance</span>
+        </span>
+      </button>
+      <span class="stage-divider" aria-hidden="true"></span>
+      <button id="step-2" class="stage-step" type="button" data-stage="2">
+        <span class="stage-index">2</span>
+        <span class="stage-copy">
+          <span class="stage-title">Build Coupons</span>
+          <span id="step-2-sub" class="stage-sub">Compile &amp; gate STL/STEP</span>
+        </span>
+      </button>
+      <span class="stage-divider" aria-hidden="true"></span>
+      <button id="step-3" class="stage-step" type="button" data-stage="3">
+        <span class="stage-index">3</span>
+        <span class="stage-copy">
+          <span class="stage-title">Record Physical Fit</span>
+          <span id="step-3-sub" class="stage-sub">Log coupon bench test</span>
+        </span>
+      </button>
+      <span class="stage-divider" aria-hidden="true"></span>
+      <button id="step-4" class="stage-step" type="button" data-stage="4">
+        <span class="stage-index">4</span>
+        <span class="stage-copy">
+          <span class="stage-title">Promote Full Part</span>
+          <span id="step-4-sub" class="stage-sub">Lock verified dimensions</span>
+        </span>
+      </button>
+    </div>
+  </nav>
 
-      <form id="form-shim" class="cad-form">
-        <p class="sign-note">Sign rule: thicker shim tightens fit (remaining clearance C = gap - shim).</p>
-        <div class="grid-2">
-          <label>Cradle opening D (mm)<input name="usable_opening_mm" type="number" step="0.05" value="17.0" required></label>
-          <label>Opening ±u_D (mm)<input name="opening_u_mm" type="number" step="0.05" value="0.5" required></label>
-          <label>Device + case T (mm)<input name="device_thickness_mm" type="number" step="0.05" value="11.4" required></label>
-          <label>Device ±u_T (mm)<input name="device_u_mm" type="number" step="0.05" value="0.3" required></label>
-          <label>Slot width (mm)<input name="slot_width_mm" type="number" step="0.1" value="78.0" required></label>
-          <label>Width ±u_W (mm)<input name="slot_width_u_mm" type="number" step="0.05" value="0.5" required></label>
-          <label>Insertion depth (mm)<input name="insertion_depth_mm" type="number" step="0.1" value="28.0" required></label>
-          <label>Depth ±u_H (mm)<input name="insertion_depth_u_mm" type="number" step="0.05" value="0.5" required></label>
-          <label>Target clearance (mm)<input name="target_clearance_mm" type="number" step="0.05" value="0.4"></label>
-          <label>Cable cutout width (mm)<input name="bottom_cable_cutout_width_mm" type="number" step="0.5" placeholder="optional"></label>
+  <main id="view-workbench" class="workspace">
+    <aside class="rail" aria-label="Part parameters and actions">
+      <section class="rail-section rail-template">
+        <h2 class="section-heading">Part Template</h2>
+        <div class="segmented" role="tablist" aria-label="CAD Template">
+          <button id="tab-shim" class="seg-btn active" type="button" role="tab" aria-selected="true" data-template="cradle_shim">
+            Cradle Shim
+          </button>
+          <button id="tab-knob" class="seg-btn" type="button" role="tab" aria-selected="false" data-template="d_shaft_knob">
+            D-Shaft Knob
+          </button>
         </div>
-        <div class="checks">
-          <label class="inline-check"><input name="retainer_lip" type="checkbox" checked> Top retainer lip</label>
-          <label class="inline-check"><input name="coupons_only" type="checkbox" checked> Coupons first (recommended)</label>
+        <div id="sign-rule-box" class="sign-rule">
+          Remaining clearance C = gap − shim thickness. Thicker shim tightens fit.
         </div>
-        <div class="actions">
-          <button id="btn-plan-shim" type="button" class="btn secondary">Plan Clearance</button>
-          <button id="btn-build-shim" type="submit" class="btn primary">Build &amp; Gate CAD</button>
-        </div>
-      </form>
+      </section>
 
-      <form id="form-knob" class="cad-form hidden">
-        <p class="sign-note">Sign rule: larger bore loosens fit (bore clearance C = printed bore - shaft).</p>
-        <div class="grid-2">
-          <label>Shaft diameter D (mm)<input name="shaft_diameter_mm" type="number" step="0.05" value="6.0" required></label>
-          <label>Shaft ±u_D (mm)<input name="shaft_diameter_u_mm" type="number" step="0.05" value="0.1" required></label>
-          <label>Across-flat F (mm)<input name="shaft_flat_thickness_mm" type="number" step="0.05" value="4.5" required></label>
-          <label>Flat ±u_F (mm)<input name="shaft_flat_u_mm" type="number" step="0.05" value="0.1" required></label>
-          <label>Shaft length (mm)<input name="shaft_length_mm" type="number" step="0.1" value="12.0" required></label>
-          <label>Length ±u_L (mm)<input name="shaft_length_u_mm" type="number" step="0.05" value="0.3" required></label>
-          <label>Knob outer OD (mm)<input name="knob_outer_diameter_mm" type="number" step="0.5" value="22.0" required></label>
-          <label>Knob height (mm)<input name="knob_height_mm" type="number" step="0.5" value="16.0" required></label>
-          <label>Target bore clearance (mm)<input name="target_bore_clearance_mm" type="number" step="0.05" value="0.25"></label>
-        </div>
-        <div class="checks">
-          <label class="inline-check"><input name="coupons_only" type="checkbox" checked> Full-depth coupons first</label>
-        </div>
-        <div class="actions">
-          <button id="btn-plan-knob" type="button" class="btn secondary">Plan Clearance</button>
-          <button id="btn-build-knob" type="submit" class="btn primary">Build &amp; Gate CAD</button>
-        </div>
-      </form>
+      <section class="rail-section rail-inputs">
+        <h2 class="section-heading">Measured Inputs (mm)</h2>
 
-      <div id="status-banner" class="banner hidden" role="status"></div>
-      <div id="plan-summary" class="card-block hidden"></div>
-    </section>
+        <form id="form-shim" class="spec-form">
+          <div class="input-pair-header">
+            <span>Dimension</span>
+            <span>Nominal (mm)</span>
+            <span>±u (mm)</span>
+          </div>
+          <div class="input-row">
+            <label for="shim-opening">Cradle opening D</label>
+            <input id="shim-opening" name="usable_opening_mm" type="number" step="0.05" value="17.0" required>
+            <input aria-label="Opening uncertainty mm" name="opening_u_mm" type="number" step="0.05" value="0.5" required>
+          </div>
+          <div class="input-row">
+            <label for="shim-device">Device + case T</label>
+            <input id="shim-device" name="device_thickness_mm" type="number" step="0.05" value="11.4" required>
+            <input aria-label="Device uncertainty mm" name="device_u_mm" type="number" step="0.05" value="0.3" required>
+          </div>
+          <div class="input-row">
+            <label for="shim-width">Inner slot width</label>
+            <input id="shim-width" name="slot_width_mm" type="number" step="0.1" value="78.0" required>
+            <input aria-label="Slot width uncertainty mm" name="slot_width_u_mm" type="number" step="0.05" value="0.5" required>
+          </div>
+          <div class="input-row">
+            <label for="shim-depth">Insertion depth</label>
+            <input id="shim-depth" name="insertion_depth_mm" type="number" step="0.1" value="28.0" required>
+            <input aria-label="Insertion depth uncertainty mm" name="insertion_depth_u_mm" type="number" step="0.05" value="0.5" required>
+          </div>
 
-    <section class="panel viewer-panel">
-      <div class="viewer-header">
+          <div class="input-row single-val">
+            <label for="shim-target">Target clearance</label>
+            <input id="shim-target" name="target_clearance_mm" type="number" step="0.05" value="0.4">
+          </div>
+          <div class="input-row single-val">
+            <label for="shim-cutout">Cable cutout width</label>
+            <input id="shim-cutout" name="bottom_cable_cutout_width_mm" type="number" step="0.5" placeholder="None">
+          </div>
+
+          <div class="checkbox-stack">
+            <label class="check-row"><input name="retainer_lip" type="checkbox" checked> Include top retainer lip (2.0 × 2.0 mm)</label>
+            <label class="check-row"><input id="shim-coupons-only" name="coupons_only" type="checkbox" checked> Generate fit-check coupons first</label>
+          </div>
+
+          <div class="form-actions">
+            <button id="btn-plan-shim" type="button" class="btn secondary">Recalculate</button>
+            <button id="btn-build-shim" type="submit" class="btn primary">Build &amp; Gate Coupons</button>
+          </div>
+        </form>
+
+        <form id="form-knob" class="spec-form hidden">
+          <div class="input-pair-header">
+            <span>Dimension</span>
+            <span>Nominal (mm)</span>
+            <span>±u (mm)</span>
+          </div>
+          <div class="input-row">
+            <label for="knob-shaft-d">Shaft diameter D</label>
+            <input id="knob-shaft-d" name="shaft_diameter_mm" type="number" step="0.05" value="6.0" required>
+            <input aria-label="Shaft diameter uncertainty mm" name="shaft_diameter_u_mm" type="number" step="0.05" value="0.1" required>
+          </div>
+          <div class="input-row">
+            <label for="knob-flat">Across-flat F</label>
+            <input id="knob-flat" name="shaft_flat_thickness_mm" type="number" step="0.05" value="4.5" required>
+            <input aria-label="Flat uncertainty mm" name="shaft_flat_u_mm" type="number" step="0.05" value="0.1" required>
+          </div>
+          <div class="input-row">
+            <label for="knob-len">Exposed shaft len</label>
+            <input id="knob-len" name="shaft_length_mm" type="number" step="0.1" value="12.0" required>
+            <input aria-label="Shaft length uncertainty mm" name="shaft_length_u_mm" type="number" step="0.05" value="0.3" required>
+          </div>
+
+          <div class="input-row single-val">
+            <label for="knob-od">Knob outer OD</label>
+            <input id="knob-od" name="knob_outer_diameter_mm" type="number" step="0.5" value="22.0" required>
+          </div>
+          <div class="input-row single-val">
+            <label for="knob-h">Knob total height</label>
+            <input id="knob-h" name="knob_height_mm" type="number" step="0.5" value="16.0" required>
+          </div>
+          <div class="input-row single-val">
+            <label for="knob-target">Target bore clearance</label>
+            <input id="knob-target" name="target_bore_clearance_mm" type="number" step="0.05" value="0.25">
+          </div>
+
+          <div class="checkbox-stack">
+            <label class="check-row"><input id="knob-coupons-only" name="coupons_only" type="checkbox" checked> Generate full-depth coupons first</label>
+          </div>
+
+          <div class="form-actions">
+            <button id="btn-plan-knob" type="button" class="btn secondary">Recalculate</button>
+            <button id="btn-build-knob" type="submit" class="btn primary">Build &amp; Gate Coupons</button>
+          </div>
+        </form>
+      </section>
+
+      <section id="rail-trial-section" class="rail-section hidden">
+        <h2 class="section-heading">Record Physical Fit Trial</h2>
+        <p id="trial-context-note" class="helper-text"></p>
+        <form id="form-trial" class="spec-form">
+          <div class="input-row single-val">
+            <label for="trial-build-select">Build</label>
+            <select id="trial-build-select" name="part_build_id" required></select>
+          </div>
+          <div class="input-row single-val">
+            <label for="trial-variant-select">Tested piece</label>
+            <select id="trial-variant-select" name="variant_label" required></select>
+          </div>
+          <div class="input-row single-val">
+            <label for="trial-material">Material</label>
+            <input id="trial-material" name="material" type="text" value="PLA" required>
+          </div>
+          <div class="input-row single-val">
+            <label for="trial-orientation">Orientation</label>
+            <input id="trial-orientation" name="print_orientation" type="text" placeholder="Auto from build">
+          </div>
+          <div class="input-row single-val">
+            <label for="trial-slicer-sec">Slicer est. (s)</label>
+            <input id="trial-slicer-sec" name="slicer_estimate_seconds" type="number" min="0" placeholder="e.g. 300">
+          </div>
+          <div class="input-row single-val">
+            <label for="trial-notes">Bench notes</label>
+            <input id="trial-notes" name="notes" type="text" placeholder="Optional fit note">
+          </div>
+
+          <div class="checkbox-stack">
+            <label class="check-row"><input name="seats_fully" type="checkbox" checked> Seats fully without forcing</label>
+            <label class="check-row"><input name="play_removed" type="checkbox" checked> Play removed</label>
+            <label class="check-row"><input name="removable_by_hand" type="checkbox" checked> Removable by hand</label>
+          </div>
+
+          <div class="form-actions">
+            <button type="submit" class="btn ink full">Save Physical Observation</button>
+          </div>
+        </form>
+        <div id="promote-callout" class="promote-box hidden"></div>
+      </section>
+    </aside>
+
+    <div id="status-banner" class="notice hidden stage-banner" role="status" aria-live="polite"></div>
+
+    <section class="sheet readiness-sheet">
+        <div class="readiness-top">
+          <div>
+            <h2 id="stage-title" class="stage-heading">Cradle Shim — Tolerance Plan</h2>
+            <p id="stage-next" class="stage-next">Review the signed clearance intervals below, then compile gated coupons.</p>
+          </div>
+          <div class="status-pills">
+            <div class="pill-pair">
+              <span class="pill-label">CAD Gates</span>
+              <span id="pill-cad-gate" class="badge neutral">NOT BUILT</span>
+            </div>
+            <div class="pill-pair">
+              <span class="pill-label">Fit Readiness</span>
+              <span id="pill-fit-readiness" class="badge warn">PLANNING</span>
+            </div>
+          </div>
+        </div>
+        <div id="plan-alerts" class="alert-stack"></div>
+      </section>
+
+      <section class="sheet gauge-sheet">
+        <div class="sheet-bar">
+          <div>
+            <h2 class="sheet-title">Signed Clearance Band</h2>
+            <p id="gauge-subtitle" class="sheet-sub">Worst-case [C_min, C_max] vs. 0.00 mm bind threshold</p>
+          </div>
+          <div id="gauge-metrics" class="metric-strip"></div>
+        </div>
+        <div id="tolerance-gauge-wrap" class="gauge-wrap"></div>
+      </section>
+
+      <section class="sheet viewport-sheet">
+        <div class="sheet-bar">
+          <div>
+            <h2 id="viewer-title" class="sheet-title">3D STL Inspection Plate</h2>
+            <p id="viewer-meta" class="sheet-sub">Build coupons to compile OpenCASCADE B-rep geometry and inspect the mesh here.</p>
+          </div>
+          <div class="cam-controls" role="group" aria-label="Camera presets">
+            <button id="cam-iso" type="button" class="btn tiny active" aria-pressed="true">Iso</button>
+            <button id="cam-top" type="button" class="btn tiny" aria-pressed="false">Top</button>
+            <button id="cam-front" type="button" class="btn tiny" aria-pressed="false">Front</button>
+            <button id="btn-reset-cam" type="button" class="btn tiny">Reset</button>
+          </div>
+        </div>
+
+        <div class="canvas-frame">
+          <canvas id="stl-canvas" width="880" height="390"></canvas>
+          <div id="viewport-empty" class="viewport-empty">
+            <p class="empty-title">No compiled STL loaded yet</p>
+            <p class="empty-sub">Click <strong>Build &amp; Gate Coupons</strong> on the left to compile real STEP + STL files and verify every feature check.</p>
+          </div>
+        </div>
+
+        <div id="artifact-bar" class="artifact-bar hidden"></div>
+      </section>
+
+      <section id="gate-sheet" class="sheet gate-sheet hidden">
+        <div class="sheet-bar">
+          <div>
+            <h2 id="gate-title" class="sheet-title">Pre-Print Verification Certificate</h2>
+            <p id="gate-subtitle" class="sheet-sub">Deterministic feature checks &amp; manifold mesh metrics</p>
+          </div>
+          <div id="mesh-badge-strip" class="metric-strip"></div>
+        </div>
+        <div id="gate-table-wrap" class="table-wrap"></div>
+      </section>
+  </main>
+
+  <main id="view-history" class="history-view hidden">
+    <section class="sheet">
+      <div class="sheet-bar">
         <div>
-          <h2 id="viewer-title">3D STL Preview</h2>
-          <p id="viewer-meta" class="muted">Build or select an artifact to inspect its mesh.</p>
+          <h2 class="sheet-title">Paired Coupon-to-Part Verification Ledger</h2>
+          <p class="sheet-sub">Tracks whether physical coupon passes predict installed full-part fit under identical print conditions.</p>
         </div>
-        <button id="btn-reset-cam" type="button" class="btn small">Reset View</button>
+        <button id="btn-back-workbench" type="button" class="btn secondary">Return to Workbench</button>
       </div>
-      <canvas id="stl-canvas" width="760" height="440"></canvas>
-      <p class="viewer-hint">Drag to orbit · Scroll to zoom · Rendered locally from binary STL (zero external CDN)</p>
-
-      <div id="artifact-list" class="artifact-list"></div>
-      <div id="gate-details" class="card-block hidden"></div>
+      <div id="history-kpi-row" class="kpi-strip"></div>
     </section>
 
-    <section class="panel history-panel">
-      <h2>Builds &amp; Physical Fit Trials</h2>
-      <div id="trial-report-summary" class="card-block"></div>
+    <div class="history-grid">
+      <section class="sheet">
+        <h2 class="sheet-title">Paired Full-Part Outcomes</h2>
+        <div id="paired-table-wrap" class="table-wrap"></div>
+      </section>
 
-      <form id="form-trial" class="cad-form compact">
-        <h3>Record Print Trial</h3>
-        <div class="grid-2">
-          <label>Build ID<select id="trial-build-select" name="part_build_id" required></select></label>
-          <label>Artifact<select id="trial-variant-select" name="variant_label" required></select></label>
-          <label>Material<input name="material" type="text" value="PLA" required></label>
-          <label>Orientation<input id="trial-orientation" name="print_orientation" type="text" placeholder="auto from build"></label>
-          <label>Slicer est. (sec)<input name="slicer_estimate_seconds" type="number" min="0" placeholder="e.g. 300"></label>
-          <label>Notes<input name="notes" type="text" placeholder="physical fit observation"></label>
-        </div>
-        <div class="checks">
-          <label class="inline-check"><input name="seats_fully" type="checkbox" checked> Seats fully</label>
-          <label class="inline-check"><input name="play_removed" type="checkbox" checked> Play removed</label>
-          <label class="inline-check"><input name="removable_by_hand" type="checkbox" checked> Removable by hand</label>
-        </div>
-        <div class="actions">
-          <button type="submit" class="btn primary">Save Trial</button>
-        </div>
-      </form>
+      <section class="sheet">
+        <h2 class="sheet-title">Recorded Trials</h2>
+        <div id="trials-list" class="record-list"></div>
+      </section>
+    </div>
 
-      <div id="builds-list" class="history-list"></div>
-      <div id="trials-list" class="history-list"></div>
+    <section class="sheet">
+      <h2 class="sheet-title">Saved Builds</h2>
+      <div id="builds-list" class="record-list"></div>
     </section>
   </main>
 

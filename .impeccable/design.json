@@ -1,0 +1,192 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-05T19:05:00+08:00",
+  "title": "Design System: Spider Forge",
+  "extensions": {
+    "colorMeta": {
+      "calibrated-cobalt": {
+        "role": "primary",
+        "displayName": "Calibrated Cobalt",
+        "canonical": "#1d4ed8",
+        "tonalRamp": ["#0c1d52", "#143080", "#1e40af", "#1d4ed8", "#3b6be6", "#7aa0f2", "#bfd3f6", "#edf2fa"]
+      },
+      "verified-emerald": {
+        "role": "secondary",
+        "displayName": "Verified Emerald",
+        "canonical": "#0f7b47",
+        "tonalRamp": ["#073820", "#0b5330", "#0f7b47", "#169c5b", "#3eb87a", "#78cfa0", "#9bd3b5", "#e8f5ee"]
+      },
+      "caution-ochre": {
+        "role": "secondary",
+        "displayName": "Caution Ochre",
+        "canonical": "#9a4708",
+        "tonalRamp": ["#471f03", "#7a3706", "#9a4708", "#b45309", "#d97706", "#f0a442", "#f0c27b", "#fef4e6"]
+      },
+      "bind-vermilion": {
+        "role": "tertiary",
+        "displayName": "Bind Vermilion",
+        "canonical": "#b91c1c",
+        "tonalRamp": ["#570c0c", "#8c1414", "#b91c1c", "#dc2626", "#eb5757", "#f28b8b", "#f2b4b4", "#fdecec"]
+      },
+      "drafting-paper": {
+        "role": "neutral",
+        "displayName": "Drafting Paper",
+        "canonical": "#f1f3f6",
+        "tonalRamp": ["#181a1d", "#2c3138", "#56606d", "#808b99", "#adb7c5", "#cfd6df", "#e7ecf2", "#f1f3f6"]
+      },
+      "inspection-sheet": {
+        "role": "neutral",
+        "displayName": "Inspection Sheet",
+        "canonical": "#ffffff",
+        "tonalRamp": ["#2c3138", "#56606d", "#808b99", "#adb7c5", "#cfd6df", "#e7ecf2", "#f7f9fc", "#ffffff"]
+      },
+      "carbon-ink": {
+        "role": "neutral",
+        "displayName": "Carbon Ink",
+        "canonical": "#181a1d",
+        "tonalRamp": ["#0d0f12", "#181a1d", "#24282e", "#2c3138", "#464e59", "#56606d", "#9aa3b0", "#d5dce6"]
+      }
+    },
+    "typographyMeta": {
+      "display": {
+        "displayName": "Stage Heading",
+        "purpose": "Active part name and build identifier on the readiness header."
+      },
+      "headline": {
+        "displayName": "Sheet Title",
+        "purpose": "Section headers for clearance gauge, 3D plate, and verification certificate."
+      },
+      "title": {
+        "displayName": "Rail Heading",
+        "purpose": "Parameter rail section titles and workflow stage titles."
+      },
+      "body": {
+        "displayName": "Engineering Body",
+        "purpose": "Guidance prose, checklists, and physical trial notes."
+      },
+      "label": {
+        "displayName": "Metrology Mono",
+        "purpose": "Tabular millimeter inputs, uncertainty pairs, SVG ticks, and gate certificate cells."
+      }
+    },
+    "shadows": [],
+    "motion": [
+      {
+        "name": "ease-control",
+        "value": "150ms ease",
+        "purpose": "Crisp color and border state transitions on buttons, tabs, and workflow stages."
+      },
+      {
+        "name": "ease-camera-orbit",
+        "value": "260ms cubic-out (1 - (1 - t)^3)",
+        "purpose": "Eased orthographic camera transitions on Iso, Top, Front, and Reset presets (disabled under prefers-reduced-motion)."
+      }
+    ],
+    "breakpoints": [
+      { "name": "tablet", "value": "1024px" },
+      { "name": "mobile", "value": "640px" }
+    ]
+  },
+  "components": [
+    {
+      "name": "Primary Action Button",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "Single Calibrated Cobalt primary build action in the workspace rail.",
+      "html": "<button class=\"ds-btn-primary\" type=\"button\">Build &amp; Gate Coupons</button>",
+      "css": ".ds-btn-primary { font-family: \"IBM Plex Sans\", \"Helvetica Neue\", Arial, sans-serif; font-size: 0.83rem; font-weight: 600; padding: 7px 12px; border-radius: 2px; border: 1px solid #1d4ed8; background: #1d4ed8; color: #ffffff; cursor: pointer; transition: background-color 150ms ease, border-color 150ms ease; } .ds-btn-primary:hover { background: #1e40af; border-color: #1e40af; } .ds-btn-primary:focus-visible { outline: 2px solid #1d4ed8; outline-offset: 2px; }"
+    },
+    {
+      "name": "Carbon Ink Commitment Button",
+      "kind": "button",
+      "refersTo": "button-ink",
+      "description": "High-contrast secondary commitment action for recording physical trial observations.",
+      "html": "<button class=\"ds-btn-ink\" type=\"button\">Save Physical Observation</button>",
+      "css": ".ds-btn-ink { font-family: \"IBM Plex Sans\", \"Helvetica Neue\", Arial, sans-serif; font-size: 0.83rem; font-weight: 600; padding: 7px 12px; border-radius: 2px; border: 1px solid #181a1d; background: #181a1d; color: #ffffff; cursor: pointer; transition: background-color 150ms ease, border-color 150ms ease; } .ds-btn-ink:hover { background: #2c3138; border-color: #2c3138; } .ds-btn-ink:focus-visible { outline: 2px solid #1d4ed8; outline-offset: 2px; }"
+    },
+    {
+      "name": "Camera Preset Button",
+      "kind": "button",
+      "refersTo": "button-secondary",
+      "description": "Compact monospace preset toggle for 3D Inspection Plate camera angles.",
+      "html": "<div class=\"ds-cam-group\"><button class=\"ds-btn-tiny ds-active\" type=\"button\">Iso</button><button class=\"ds-btn-tiny\" type=\"button\">Top</button><button class=\"ds-btn-tiny\" type=\"button\">Front</button></div>",
+      "css": ".ds-cam-group { display: inline-flex; gap: 5px; } .ds-btn-tiny { font-family: \"IBM Plex Mono\", Consolas, monospace; font-size: 0.74rem; font-weight: 500; padding: 4px 9px; border-radius: 2px; border: 1px solid #cfd6df; background: #f7f9fc; color: #2c3138; cursor: pointer; transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease; } .ds-btn-tiny:hover { background: #e7ecf2; color: #181a1d; } .ds-btn-tiny.ds-active { background: #edf2fa; border-color: #1d4ed8; color: #1d4ed8; font-weight: 600; } .ds-btn-tiny:focus-visible { outline: 2px solid #1d4ed8; outline-offset: 2px; }"
+    },
+    {
+      "name": "Tabular Numeric Input",
+      "kind": "input",
+      "refersTo": "input-numeric",
+      "description": "Millimeter measurement and ±u uncertainty input aligned with tabular monospace digits.",
+      "html": "<label class=\"ds-field\"><span class=\"ds-field-label\">Cradle opening D</span><input class=\"ds-input\" type=\"number\" step=\"0.05\" value=\"17.0\" /></label>",
+      "css": ".ds-field { display: inline-flex; align-items: center; gap: 10px; font-family: \"IBM Plex Sans\", \"Helvetica Neue\", Arial, sans-serif; } .ds-field-label { font-size: 0.82rem; font-weight: 500; color: #2c3138; } .ds-input { width: 88px; padding: 5px 8px; border-radius: 2px; border: 1px solid #adb7c5; background: #f7f9fc; color: #181a1d; font-family: \"IBM Plex Mono\", Consolas, monospace; font-variant-numeric: tabular-nums; font-size: 0.82rem; transition: border-color 140ms ease, background-color 140ms ease; } .ds-input:focus { background: #ffffff; border-color: #1d4ed8; outline: 2px solid #1d4ed8; outline-offset: 2px; }"
+    },
+    {
+      "name": "Gate & Readiness Status Badges",
+      "kind": "chip",
+      "refersTo": "badge-pass",
+      "description": "Semantic monospace status badges pairing CAD gate verification with physical fit readiness.",
+      "html": "<div class=\"ds-badge-row\"><span class=\"ds-badge ds-ok\">ALL GATES PASS</span><span class=\"ds-badge ds-warn\">COUPON REQUIRED</span><span class=\"ds-badge ds-err\">BLOCKED</span></div>",
+      "css": ".ds-badge-row { display: inline-flex; gap: 8px; flex-wrap: wrap; } .ds-badge { display: inline-flex; align-items: center; font-family: \"IBM Plex Mono\", Consolas, monospace; font-variant-numeric: tabular-nums; font-size: 0.72rem; font-weight: 600; padding: 2px 7px; border-radius: 2px; border: 1px solid transparent; } .ds-ok { background: #e8f5ee; color: #0f7b47; border-color: #9bd3b5; } .ds-warn { background: #fef4e6; color: #9a4708; border-color: #f0c27b; } .ds-err { background: #fdecec; color: #b91c1c; border-color: #f2b4b4; }"
+    },
+    {
+      "name": "4-Stage Workflow Stepper Item",
+      "kind": "nav",
+      "refersTo": "sheet",
+      "description": "Interactive progression step encoding done, active, and bench-attention states.",
+      "html": "<div class=\"ds-steps\"><button class=\"ds-step ds-done\" type=\"button\"><span class=\"ds-idx\">2</span><span class=\"ds-copy\"><strong>Build Coupons</strong><span>3 gated artifacts</span></span></button><button class=\"ds-step ds-attn\" type=\"button\"><span class=\"ds-idx\">3</span><span class=\"ds-copy\"><strong>Record Physical Fit</strong><span>Print coupon &amp; log fit</span></span></button></div>",
+      "css": ".ds-steps { display: inline-flex; gap: 8px; font-family: \"IBM Plex Sans\", \"Helvetica Neue\", Arial, sans-serif; } .ds-step { display: inline-flex; align-items: center; gap: 9px; padding: 6px 10px; border-radius: 3px; border: 1px solid #cfd6df; background: #ffffff; text-align: left; cursor: pointer; } .ds-step.ds-attn { background: #fef4e6; border-color: #f0c27b; } .ds-idx { width: 22px; height: 22px; border-radius: 999px; display: grid; place-items: center; font-family: \"IBM Plex Mono\", Consolas, monospace; font-size: 0.74rem; font-weight: 700; color: #ffffff; background: #0f7b47; } .ds-step.ds-attn .ds-idx { background: #9a4708; } .ds-copy { display: flex; flex-direction: column; } .ds-copy strong { font-size: 0.82rem; color: #181a1d; } .ds-copy span { font-size: 0.72rem; color: #56606d; } .ds-step:focus-visible { outline: 2px solid #1d4ed8; outline-offset: 2px; }"
+    },
+    {
+      "name": "Inspection Sheet Container",
+      "kind": "card",
+      "refersTo": "sheet",
+      "description": "Zero-shadow white inspection card framed by a 1px hairline rule over cool drafting paper.",
+      "html": "<section class=\"ds-sheet\"><header class=\"ds-sheet-head\"><h3>Signed Clearance Band</h3><span>Gap G: 5.60 mm [4.80, 6.40]</span></header><p class=\"ds-sheet-body\">Remaining depth clearance C = G &minus; S relative to the 0.00 mm bind threshold.</p></section>",
+      "css": ".ds-sheet { background: #ffffff; border: 1px solid #cfd6df; border-radius: 3px; padding: 12px 16px; font-family: \"IBM Plex Sans\", \"Helvetica Neue\", Arial, sans-serif; color: #2c3138; } .ds-sheet-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 6px; } .ds-sheet-head h3 { margin: 0; font-size: 0.9rem; font-weight: 600; color: #181a1d; } .ds-sheet-head span { font-family: \"IBM Plex Mono\", Consolas, monospace; font-size: 0.73rem; padding: 2px 7px; border-radius: 2px; background: #f7f9fc; border: 1px solid #cfd6df; color: #181a1d; } .ds-sheet-body { margin: 0; font-size: 0.8rem; color: #56606d; }"
+    }
+  ],
+  "narrative": {
+    "northStar": "Swiss Metrology Lab Sheet",
+    "overview": "Spider Forge is built for hardware makers working at a daylight desk beside digital calipers, steel scales, and a 3D slicer. Every visual choice treats the browser window as an inspection certificate rather than a dark-mode developer console: cool drafting paper (#f1f3f6) recedes behind crisp white sheets (#ffffff) divided by 1px architectural hairlines (#cfd6df), anchoring attention on signed tolerance math, deterministic CAD gates, and verified physical fit progression.\n\nDensity is calibrated for rapid engineering scanning without simultaneous-panel clutter. The 4-stage verification loop (Measure & Plan -> Build Coupons -> Record Physical Fit -> Promote Full Part) sits permanently beneath a dark carbon-ink utility bar, while secondary build and trial ledgers move into a dedicated view. Every measurement, uncertainty, and clearance interval stays explicit and tabular—never compressed into decorative gradients, blurred glass, or opaque tight/loose sliders.",
+    "keyCharacteristics": [
+      "Daylight cool drafting ground with pure white 1px-ruled inspection sheets and zero drop shadows.",
+      "Self-hosted offline IBM Plex Sans paired with tabular IBM Plex Mono across HTML, SVG charts, and 3D canvas readouts.",
+      "Strict color discipline: calibrated cobalt for the single primary build action; emerald, ochre, and vermilion reserved strictly for deterministic gate and readiness states.",
+      "Crisp 2px–3px architectural radii that echo drafted engineering drawings rather than soft SaaS cards."
+    ],
+    "rules": [
+      {
+        "name": "The Semantic Ink Rule",
+        "body": "Emerald, ochre, and vermilion are never decorative; they appear only on deterministic gate outcomes, clearance risk intervals, and workflow readiness states.",
+        "section": "colors"
+      },
+      {
+        "name": "The Single Cobalt Action Rule",
+        "body": "Keep at most one solid Calibrated Cobalt button active in the workspace rail (Build & Gate Coupons); secondary commitment actions (Save Physical Observation) use Carbon Ink (#181a1d) so primary actions never compete.",
+        "section": "colors"
+      },
+      {
+        "name": "The Tabular Millimeter Rule",
+        "body": "Every physical dimension, tolerance bound, bounding box, and build identifier uses IBM Plex Mono with font-variant-numeric: tabular-nums so columns align vertically to the decimal point.",
+        "section": "typography"
+      },
+      {
+        "name": "The Zero-Shadow Sheet Rule",
+        "body": "Never add box-shadow elevation or glassmorphism blur to sheets, cards, or popovers; establish hierarchy strictly through 1px hairline borders and surface value contrast.",
+        "section": "elevation"
+      }
+    ],
+    "dos": [
+      "Do separate CAD Gates from Fit Readiness visually at all times so a passing mesh check never implies verified physical fit.",
+      "Do self-host all font assets (IBM Plex Sans, IBM Plex Mono) under static/fonts/ to guarantee 100% offline reliability.",
+      "Do use IBM Plex Mono with tabular-nums for every millimeter value, tolerance interval, bounding box, and certificate check.",
+      "Do construct all dynamic DOM and SVG elements strictly with createElement, createElementNS, textContent, and replaceChildren."
+    ],
+    "donts": [
+      "Don't fall back to warm cream (#f5f3ee) grounds, dark-slate dev dashboards, drop shadows, or 10px+ rounded SaaS cards.",
+      "Don't hide signed clearance direction behind a generic tight/standard/loose slider or duplicate warning text verbatim across stacked banners.",
+      "Don't use innerHTML, outerHTML, insertAdjacentHTML, document.write, eval, or external CDN links anywhere in static/.",
+      "Don't hide critical calibration context (active printer profile, clearance metrics, or workflow stages) with display: none on mobile viewports."
+    ]
+  }
+}

@@ -1,14 +1,22 @@
 /* Spider Forge Local Workbench UI — strict DOM API only (zero innerHTML / eval). */
 "use strict";
 
+const SVG_NS = "http://www.w3.org/2000/svg";
+
+const FONT_SANS = '"IBM Plex Sans", "Helvetica Neue", Arial, sans-serif';
+const FONT_MONO = '"IBM Plex Mono", Consolas, monospace';
+
 const state = {
+  view: "workbench",
   template: "cradle_shim",
   builds: [],
   trials: [],
+  report: null,
+  activePlan: null,
   activeBuild: null,
   activeArtifactLabel: null,
   mesh: null,
-  cam: { yaw: 0.65, pitch: 0.48, zoom: 1.0, dragging: false, lastX: 0, lastY: 0 },
+  cam: { yaw: 0.68, pitch: 0.46, zoom: 1.0, preset: "iso", animFrame: 0, dragging: false, lastX: 0, lastY: 0 },
 };
 
 function el(tag, attrs = {}, children = []) {
@@ -34,10 +42,49 @@ function el(tag, attrs = {}, children = []) {
   return node;
 }
 
+function svgEl(tag, attrs = {}, children = []) {
+  const node = document.createElementNS(SVG_NS, tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k === "text") {
+      node.textContent = v;
+    } else if (v !== null && v !== undefined) {
+      node.setAttribute(k, String(v));
+    }
+  }
+  for (const child of children) {
+    if (child) node.appendChild(child);
+  }
+  return node;
+}
+
+function iconDownload() {
+  return svgEl("svg", { width: "13", height: "13", viewBox: "0 0 16 16", fill: "none", "aria-hidden": "true" }, [
+    svgEl("path", { d: "M8 2v8m0 0l-3-3m3 3l3-3M3 13h10", stroke: "currentColor", "stroke-width": "1.6", "stroke-linecap": "round", "stroke-linejoin": "round" }),
+  ]);
+}
+
 function setBanner(kind, message) {
   const banner = document.getElementById("status-banner");
-  banner.className = `banner ${kind}`;
+  if (!message) {
+    banner.className = "notice hidden";
+    banner.textContent = "";
+    return;
+  }
+  banner.className = `notice ${kind}`;
   banner.textContent = message;
+}
+
+function badgeClass(val) {
+  if (val === true || val === "PASS" || val === "READY_FROM_COUPON" || val === "READY_WORST_CASE_CLEAR") {
+    return "badge ok";
+  }
+  if (val === "COUPON_REQUIRED" || val === "NEEDS_ADJUSTMENT" || val === "PLANNING") {
+    return "badge warn";
+  }
+  if (val === "NOT BUILT") {
+    return "badge neutral";
+  }
+  return "badge err";
 }
 
 async function apiJson(url, opts = {}) {
@@ -53,7 +100,7 @@ async function apiJson(url, opts = {}) {
   return body;
 }
 
-/* ---------- Binary STL Parser + Canvas 2D Isometric/Orbit Renderer ---------- */
+/* ---------- Binary STL Parser + Daylight Drafting 3D Renderer ---------- */
 
 function parseBinaryStl(buffer) {
   if (buffer.byteLength < 84) {
@@ -67,9 +114,6 @@ function parseBinaryStl(buffer) {
 
   let offset = 84;
   for (let i = 0; i < count && offset + 50 <= buffer.byteLength; i++) {
-    const nx = view.getFloat32(offset, true);
-    const ny = view.getFloat32(offset + 4, true);
-    const nz = view.getFloat32(offset + 8, true);
     const verts = [];
     for (let v = 0; v < 3; v++) {
       const vo = offset + 12 + v * 12;
@@ -84,7 +128,7 @@ function parseBinaryStl(buffer) {
       if (z > maxZ) maxZ = z;
       verts.push([x, y, z]);
     }
-    tris.push({ n: [nx, ny, nz], v: verts });
+    tris.push({ v: verts });
     offset += 50;
   }
 
@@ -100,10 +144,7 @@ function parseBinaryStl(buffer) {
       v[2] = (v[2] - cz) / span;
     }
   }
-  return {
-    tris,
-    bbox: [maxX - minX, maxY - minY, maxZ - minZ],
-  };
+  return { tris, bbox: [maxX - minX, maxY - minY, maxZ - minZ], span };
 }
 
 function rotatePoint(p, yaw, pitch) {
@@ -117,24 +158,112 @@ function rotatePoint(p, yaw, pitch) {
   return [x1, y2, z2];
 }
 
+function setActiveCamPreset(presetName) {
+  state.cam.preset = presetName;
+  const map = { iso: "cam-iso", top: "cam-top", front: "cam-front" };
+  for (const [key, id] of Object.entries(map)) {
+    const btn = document.getElementById(id);
+    if (!btn) continue;
+    const isActive = key === presetName;
+    btn.classList.toggle("active", isActive);
+    btn.setAttribute("aria-pressed", isActive ? "true" : "false");
+  }
+}
+
+function animateCameraTo(targetYaw, targetPitch, targetZoom, presetName) {
+  if (state.cam.animFrame) {
+    cancelAnimationFrame(state.cam.animFrame);
+    state.cam.animFrame = 0;
+  }
+  setActiveCamPreset(presetName);
+  const reduced = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  if (reduced) {
+    state.cam.yaw = targetYaw;
+    state.cam.pitch = targetPitch;
+    state.cam.zoom = targetZoom;
+    renderStl();
+    return;
+  }
+  const startYaw = state.cam.yaw;
+  const startPitch = state.cam.pitch;
+  const startZoom = state.cam.zoom;
+  const startTime = performance.now();
+  const duration = 260;
+
+  function tick(now) {
+    const t = Math.min(1, (now - startTime) / duration);
+    const ease = 1 - Math.pow(1 - t, 3);
+    state.cam.yaw = startYaw + (targetYaw - startYaw) * ease;
+    state.cam.pitch = startPitch + (targetPitch - startPitch) * ease;
+    state.cam.zoom = startZoom + (targetZoom - startZoom) * ease;
+    renderStl();
+    if (t < 1) {
+      state.cam.animFrame = requestAnimationFrame(tick);
+    } else {
+      state.cam.animFrame = 0;
+    }
+  }
+  state.cam.animFrame = requestAnimationFrame(tick);
+}
+
 function renderStl() {
   const canvas = document.getElementById("stl-canvas");
   const ctx = canvas.getContext("2d");
-  const w = canvas.width;
-  const h = canvas.height;
+  const rect = canvas.getBoundingClientRect();
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const w = Math.max(240, Math.round(rect.width || 880));
+  const h = Math.max(180, Math.round(rect.height || 296));
+  if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+    canvas.width = Math.round(w * dpr);
+    canvas.height = Math.round(h * dpr);
+  }
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, w, h);
 
+  // Drafted orthographic inspection plate reference marks & datum crosshair
+  const gridStep = 28;
+  ctx.strokeStyle = "#e8edf3";
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  for (let gx = (w / 2) % gridStep; gx < w; gx += gridStep) {
+    ctx.moveTo(Math.round(gx) + 0.5, 0);
+    ctx.lineTo(Math.round(gx) + 0.5, h);
+  }
+  for (let gy = (h / 2) % gridStep; gy < h; gy += gridStep) {
+    ctx.moveTo(0, Math.round(gy) + 0.5);
+    ctx.lineTo(w, Math.round(gy) + 0.5);
+  }
+  ctx.stroke();
+
+  // Center datum hairline ticks
+  ctx.strokeStyle = "#cbd5e1";
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(w / 2 - 10, Math.round(h / 2) + 0.5);
+  ctx.lineTo(w / 2 + 10, Math.round(h / 2) + 0.5);
+  ctx.moveTo(Math.round(w / 2) + 0.5, h / 2 - 10);
+  ctx.lineTo(Math.round(w / 2) + 0.5, h / 2 + 10);
+  ctx.stroke();
+
+  // Perimeter metrology corner ticks
+  ctx.strokeStyle = "#adb7c5";
+  ctx.beginPath();
+  ctx.moveTo(10, 18); ctx.lineTo(10, 10); ctx.lineTo(18, 10);
+  ctx.moveTo(w - 18, 10); ctx.lineTo(w - 10, 10); ctx.lineTo(w - 10, 18);
+  ctx.moveTo(10, h - 18); ctx.lineTo(10, h - 10); ctx.lineTo(18, h - 10);
+  ctx.moveTo(w - 18, h - 10); ctx.lineTo(w - 10, h - 10); ctx.lineTo(w - 10, h - 18);
+  ctx.stroke();
+
+  const emptyEl = document.getElementById("viewport-empty");
   if (!state.mesh) {
-    ctx.fillStyle = "#9aa7b8";
-    ctx.font = "14px ui-monospace, Menlo, monospace";
-    ctx.textAlign = "center";
-    ctx.fillText("No STL loaded yet — build a shim or knob to preview.", w / 2, h / 2);
+    emptyEl.classList.remove("hidden");
     return;
   }
+  emptyEl.classList.add("hidden");
 
   const { yaw, pitch, zoom } = state.cam;
-  const scale = Math.min(w, h) * 0.62 * zoom;
-  const light = [0.4, -0.55, 0.73];
+  const scale = Math.min(w, h) * 0.64 * zoom;
+  const light = [0.42, -0.52, 0.74];
 
   const projected = [];
   for (const t of state.mesh.tris) {
@@ -150,7 +279,7 @@ function renderStl() {
     const nlen = Math.hypot(nx, ny, nz) || 1;
     nx /= nlen; ny /= nlen; nz /= nlen;
 
-    const shade = Math.max(0.18, Math.min(1.0, Math.abs(nx * light[0] + ny * light[1] + nz * light[2]) * 0.85 + 0.18));
+    const shade = Math.max(0.2, Math.min(1.0, Math.abs(nx * light[0] + ny * light[1] + nz * light[2]) * 0.78 + 0.24));
     const depth = (r0[1] + r1[1] + r2[1]) / 3.0;
     projected.push({
       depth,
@@ -165,12 +294,12 @@ function renderStl() {
 
   projected.sort((a, b) => b.depth - a.depth);
   for (const tri of projected) {
-    const r = Math.round(45 + tri.shade * 95);
-    const g = Math.round(130 + tri.shade * 95);
-    const b = Math.round(185 + tri.shade * 65);
+    const r = Math.round(115 + tri.shade * 88);
+    const g = Math.round(145 + tri.shade * 78);
+    const b = Math.round(188 + tri.shade * 52);
     ctx.fillStyle = `rgb(${r},${g},${b})`;
-    ctx.strokeStyle = "rgba(8, 16, 26, 0.35)";
-    ctx.lineWidth = 0.6;
+    ctx.strokeStyle = "rgba(24, 26, 29, 0.28)";
+    ctx.lineWidth = 0.75;
     ctx.beginPath();
     ctx.moveTo(tri.pts[0][0], tri.pts[0][1]);
     ctx.lineTo(tri.pts[1][0], tri.pts[1][1]);
@@ -179,20 +308,542 @@ function renderStl() {
     ctx.fill();
     ctx.stroke();
   }
+
+  // Calibrated orientation triad in bottom-left of build plate
+  const ox = 44, oy = h - 38, axisLen = 22;
+  const axes = [
+    { vec: [1, 0, 0], label: "X", color: "#b91c1c" },
+    { vec: [0, 1, 0], label: "Y", color: "#0f7b47" },
+    { vec: [0, 0, 1], label: "Z", color: "#1d4ed8" },
+  ];
+  ctx.font = `600 10.5px ${FONT_MONO}`;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  for (const ax of axes) {
+    const rp = rotatePoint(ax.vec, yaw, pitch);
+    const ex = ox + rp[0] * axisLen;
+    const ey = oy - rp[2] * axisLen;
+    ctx.strokeStyle = ax.color;
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(ox, oy);
+    ctx.lineTo(ex, ey);
+    ctx.stroke();
+    ctx.fillStyle = ax.color;
+    ctx.fillText(ax.label, ox + rp[0] * (axisLen + 10), oy - rp[2] * (axisLen + 10));
+  }
+
+  // Calibrated millimeter scale bar in bottom-right corner
+  const pxPerMm = scale / (state.mesh.span || 1);
+  const candidates = [1, 2, 5, 10, 20, 50, 100];
+  let barMm = candidates[0];
+  for (const c of candidates) {
+    if (c * pxPerMm >= 42 && c * pxPerMm <= 112) {
+      barMm = c;
+      break;
+    }
+    if (c * pxPerMm <= 112) barMm = c;
+  }
+  const barPx = Math.max(24, Math.min(120, Math.round(barMm * pxPerMm)));
+  const bx2 = w - 20;
+  const bx1 = bx2 - barPx;
+  const by = h - 22;
+  ctx.strokeStyle = "#475569";
+  ctx.lineWidth = 1.4;
+  ctx.beginPath();
+  ctx.moveTo(bx1, by - 4); ctx.lineTo(bx1, by);
+  ctx.lineTo(bx2, by); ctx.lineTo(bx2, by - 4);
+  ctx.stroke();
+  ctx.fillStyle = "#475569";
+  ctx.font = `500 10px ${FONT_MONO}`;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "bottom";
+  ctx.fillText(`${barMm} mm`, (bx1 + bx2) / 2, by - 5);
+}
+
+/* ---------- Signature Move: Inline SVG Signed Clearance-Band Gauge ---------- */
+
+function renderToleranceGauge(plan, templateName) {
+  const wrap = document.getElementById("tolerance-gauge-wrap");
+  const metricsBox = document.getElementById("gauge-metrics");
+  const sub = document.getElementById("gauge-subtitle");
+
+  if (!plan) {
+    wrap.replaceChildren();
+    metricsBox.replaceChildren();
+    return;
+  }
+
+  const isShim = templateName === "cradle_shim";
+  const rows = (plan.coupon_variants || []).map((v) => {
+    if (isShim) {
+      return {
+        label: v.label,
+        dim: `S = ${v.shim_thickness_mm.toFixed(2)} mm`,
+        min: v.remaining_clearance_min_mm,
+        nom: v.remaining_clearance_nom_mm,
+        max: v.remaining_clearance_max_mm,
+        bind: v.binding_risk,
+      };
+    }
+    return {
+      label: v.label,
+      dim: `B = ${v.bore_diameter_mm.toFixed(2)} mm`,
+      min: v.bore_clearance_min_mm,
+      nom: v.bore_clearance_nom_mm,
+      max: v.bore_clearance_max_mm,
+      bind: v.binding_risk,
+    };
+  });
+
+  if (isShim) {
+    sub.textContent = "Remaining depth clearance C = G − S (positive = free slip, < 0.00 mm = binding interference)";
+    metricsBox.replaceChildren(
+      el("span", { className: "metric-chip", text: `Gap G: ${plan.gap_nom_mm.toFixed(2)} mm [${plan.gap_min_mm.toFixed(2)}, ${plan.gap_max_mm.toFixed(2)}]` }),
+      el("span", { className: "metric-chip", text: `Width: ${plan.shim_width_mm.toFixed(2)} mm (L_min +${plan.lateral_clearance_min_mm.toFixed(2)})` }),
+      el("span", { className: "metric-chip", text: `Depth: ${plan.shim_height_mm.toFixed(2)} mm (M_min +${plan.depth_margin_min_mm.toFixed(2)})` })
+    );
+  } else {
+    sub.textContent = "Internal bore clearance C = B − D_shaft (positive = slip clearance, < 0.00 mm = press bind)";
+    metricsBox.replaceChildren(
+      el("span", { className: "metric-chip", text: `Bore depth: ${plan.bore_depth_mm.toFixed(2)} mm` }),
+      el("span", { className: "metric-chip", text: `Top cap: ${plan.top_cap_thickness_mm.toFixed(2)} mm` }),
+      el("span", { className: "metric-chip", text: `Min wall: ${plan.outer_wall_min_mm.toFixed(2)} mm` })
+    );
+  }
+
+  let lo = -0.8;
+  let hi = 1.8;
+  for (const r of rows) {
+    lo = Math.min(lo, r.min - 0.25);
+    hi = Math.max(hi, r.max + 0.25);
+  }
+  lo = Math.floor(lo * 5) / 5;
+  hi = Math.ceil(hi * 5) / 5;
+
+  const isNarrow = wrap.clientWidth > 0 && wrap.clientWidth < 520;
+  const width = isNarrow ? 440 : 760;
+  const padL = isNarrow ? 110 : 178;
+  const padR = isNarrow ? 78 : 96;
+  const plotW = width - padL - padR;
+  const rowH = isNarrow ? 30 : 29;
+  const topY = isNarrow ? 19 : 23;
+  const height = topY + rows.length * rowH + (isNarrow ? 19 : 28);
+
+  const toX = (val) => padL + ((val - lo) / (hi - lo)) * plotW;
+  const xZero = toX(0);
+  const safeMin = isShim ? plan.min_safe_clearance_mm : plan.min_safe_bore_clearance_mm;
+  const maxPlay = isShim ? plan.max_acceptable_play_mm : plan.max_acceptable_bore_play_mm;
+  const xSafeLo = toX(safeMin);
+  const xSafeHi = toX(Math.min(hi, maxPlay));
+
+  const children = [];
+
+  // Shaded bind zone (< 0 mm) and target safe band
+  if (xZero > padL) {
+    children.push(
+      svgEl("rect", {
+        x: padL,
+        y: topY - 4,
+        width: Math.max(0, xZero - padL),
+        height: rows.length * rowH + 4,
+        fill: "#fdecec",
+      })
+    );
+  }
+  if (xSafeHi > xSafeLo) {
+    children.push(
+      svgEl("rect", {
+        x: xSafeLo,
+        y: topY - 4,
+        width: xSafeHi - xSafeLo,
+        height: rows.length * rowH + 4,
+        fill: "#eef8f2",
+      })
+    );
+  }
+
+  // Tick gridlines
+  const tickStep = isNarrow ? 1.0 : (hi - lo > 3 ? 0.5 : 0.25);
+  for (let v = Math.ceil(lo / tickStep) * tickStep; v <= hi + 1e-6; v += tickStep) {
+    const xv = toX(v);
+    const isZero = Math.abs(v) < 1e-6;
+    children.push(
+      svgEl("line", {
+        x1: xv,
+        y1: topY - 4,
+        x2: xv,
+        y2: topY + rows.length * rowH,
+        stroke: isZero ? "#b91c1c" : "#dce2ea",
+        "stroke-width": isZero ? "1.6" : "1",
+        "stroke-dasharray": isZero ? "4 3" : null,
+      })
+    );
+    children.push(
+      svgEl("text", {
+        x: xv,
+        y: topY + rows.length * rowH + 15,
+        "text-anchor": "middle",
+        fill: isZero ? "#b91c1c" : "#56606d",
+        "font-family": FONT_MONO,
+        "font-size": isNarrow ? "10" : "10.5",
+        "font-weight": isZero ? "600" : "500",
+        text: `${v >= 0 ? "+" : ""}${v.toFixed(2)}`,
+      })
+    );
+  }
+
+  // Top zone labels — BIND stays strictly left of 0.00 dashed line
+  const bindSpace = xZero - padL;
+  if (bindSpace > 36) {
+    children.push(
+      svgEl("text", {
+        x: xZero - 6,
+        y: topY - 9,
+        "text-anchor": "end",
+        fill: "#b91c1c",
+        "font-family": FONT_MONO,
+        "font-size": isNarrow ? "9.5" : "10",
+        "font-weight": "600",
+        text: bindSpace >= 82 ? "BIND (< 0 mm)" : "BIND < 0",
+      })
+    );
+  }
+  children.push(
+    svgEl("text", {
+      x: Math.max(xSafeLo + 4, xZero + 6),
+      y: topY - 9,
+      fill: "#0f7b47",
+      "font-family": FONT_MONO,
+      "font-size": isNarrow ? "9.5" : "10",
+      "font-weight": "600",
+      text: "TARGET CLEARANCE",
+    })
+  );
+
+  // Interval bars per coupon variant
+  rows.forEach((r, idx) => {
+    const cy = topY + idx * rowH + rowH / 2;
+    const x1 = toX(r.min);
+    const x2 = toX(r.max);
+    const xn = toX(r.nom);
+    const strokeCol = r.bind ? "#b45309" : "#0f7b47";
+    const fillCol = r.bind ? "#f59e0b" : "#16a34a";
+
+    children.push(
+      svgEl("text", {
+        x: 4,
+        y: isNarrow ? cy - 3 : cy - 1,
+        fill: "#181a1d",
+        "font-family": FONT_SANS,
+        "font-size": isNarrow ? "10.5" : "11.5",
+        "font-weight": "600",
+        text: r.label,
+      }),
+      svgEl("text", {
+        x: 4,
+        y: isNarrow ? cy + 9 : cy + 11,
+        fill: "#56606d",
+        "font-family": FONT_MONO,
+        "font-size": isNarrow ? "9" : "10",
+        text: r.dim,
+      }),
+      svgEl("line", {
+        x1,
+        y1: cy,
+        x2,
+        y2: cy,
+        stroke: strokeCol,
+        "stroke-width": "5",
+        "stroke-linecap": "round",
+        opacity: "0.35",
+      }),
+      svgEl("circle", {
+        cx: xn,
+        cy,
+        r: isNarrow ? "4.5" : "5",
+        fill: fillCol,
+        stroke: "#ffffff",
+        "stroke-width": "1.5",
+      }),
+      svgEl("text", {
+        x: x2 + 6,
+        y: cy + 3.5,
+        fill: "#2c3138",
+        "font-family": FONT_MONO,
+        "font-size": isNarrow ? "9.5" : "10",
+        text: `[${r.min.toFixed(2)}, ${r.max.toFixed(2)}]`,
+      })
+    );
+  });
+
+  const svg = svgEl("svg", {
+    class: "gauge-svg",
+    viewBox: `0 0 ${width} ${height}`,
+    role: "img",
+    "aria-label": "Signed clearance interval chart showing nominal and worst-case bounds relative to zero millimeter bind line",
+  }, children);
+  wrap.replaceChildren(svg);
+}
+
+/* ---------- Workflow Stepper + Stage State ---------- */
+
+function updateWorkflowStepper() {
+  const s1 = document.getElementById("step-1");
+  const s2 = document.getElementById("step-2");
+  const s3 = document.getElementById("step-3");
+  const s4 = document.getElementById("step-4");
+  const all = [s1, s2, s3, s4];
+  for (const s of all) {
+    s.classList.remove("active", "done", "attention");
+  }
+
+  const build = state.activeBuild;
+  if (!build) {
+    s1.classList.add("active");
+    document.getElementById("step-1-sub").textContent = state.activePlan ? "Plan computed — ready to build" : "Enter caliper measurements";
+    document.getElementById("step-2-sub").textContent = "Compile & gate STL/STEP";
+    document.getElementById("step-3-sub").textContent = "Log coupon bench test";
+    document.getElementById("step-4-sub").textContent = "Lock verified dimensions";
+    return;
+  }
+
+  s1.classList.add("done");
+  document.getElementById("step-1-sub").textContent = `${humanTemplateName(build.template_name)} planned`;
+
+  const buildTrials = state.trials.filter((t) => t.part_build_id === build.build_id);
+  const passingCoupon = buildTrials.find((t) => t.artifact_role === "coupon" && t.verdict === "PASS" && !t.legacy_unvalidated);
+
+  if (build.source_coupon_trial_id) {
+    s2.classList.add("done");
+    s3.classList.add("done");
+    s4.classList.add(build.fit_readiness === "READY_FROM_COUPON" ? "done" : "attention");
+    document.getElementById("step-2-sub").textContent = "Coupons verified";
+    document.getElementById("step-3-sub").textContent = `Trial ${build.source_coupon_trial_id}`;
+    document.getElementById("step-4-sub").textContent = build.fit_readiness === "READY_FROM_COUPON" ? "Promoted & ready to print" : "Condition/geometry mismatch";
+    return;
+  }
+
+  s2.classList.add("done");
+  document.getElementById("step-2-sub").textContent = `${build.artifacts.length} gated artifacts`;
+
+  if (passingCoupon) {
+    s3.classList.add("done");
+    s4.classList.add("active");
+    document.getElementById("step-3-sub").textContent = `${passingCoupon.variant_label} PASS`;
+    document.getElementById("step-4-sub").textContent = "Click Promote Winning Coupon";
+  } else {
+    s3.classList.add(build.fit_readiness === "COUPON_REQUIRED" ? "attention" : "active");
+    document.getElementById("step-3-sub").textContent = "Print coupon & log fit below";
+    document.getElementById("step-4-sub").textContent = "Awaiting passing coupon trial";
+  }
+}
+
+function renderReadinessFromPlan(plan, templateName) {
+  const title = templateName === "cradle_shim" ? "Cradle Shim — Clearance Plan" : "D-Shaft Knob — Clearance Plan";
+  document.getElementById("stage-title").textContent = title;
+  document.getElementById("stage-next").textContent = plan.feasible
+    ? "Measurements are feasible. Compile gated fit-check coupons to inspect the 3D STL and slice for your printer."
+    : "Blocked by geometric or minimum-wall constraints. Adjust measurements before compiling.";
+
+  const gatePill = document.getElementById("pill-cad-gate");
+  gatePill.className = "badge neutral";
+  gatePill.textContent = "NOT BUILT";
+
+  const fitPill = document.getElementById("pill-fit-readiness");
+  if (!plan.feasible) {
+    fitPill.className = "badge err";
+    fitPill.textContent = "BLOCKED";
+  } else if (plan.binding_risk) {
+    fitPill.className = "badge warn";
+    fitPill.textContent = "COUPON REQUIRED";
+  } else {
+    fitPill.className = "badge ok";
+    fitPill.textContent = "WORST-CASE CLEAR";
+  }
+
+  const alerts = document.getElementById("plan-alerts");
+  const nodes = [];
+  for (const r of plan.blocking_reasons || []) {
+    nodes.push(el("div", { className: "notice err", text: `Blocked: ${r}` }));
+  }
+  for (const w of plan.warnings || []) {
+    nodes.push(el("div", { className: "notice warn", text: cleanProse(w) }));
+  }
+  alerts.replaceChildren(...nodes);
+}
+
+function humanTemplateName(slug) {
+  if (slug === "cradle_shim") return "Cradle Shim";
+  if (slug === "d_shaft_knob") return "D-Shaft Knob";
+  return String(slug || "").replace(/_/g, " ");
+}
+
+function cleanProse(text) {
+  return String(text || "")
+    .replace(/`/g, "")
+    .replace(/then run promote-coupon to generate the final full_shim/gi, "then promote it to generate the final full shim")
+    .replace(/then run promote-coupon to generate the final full_knob/gi, "then promote it to generate the final full knob")
+    .replace(/run promote-coupon on the winning trial/gi, "promote the winning trial")
+    .replace(/log the full_part trial in SQLite/gi, "log the full-part physical trial on the left")
+    .replace(/\bfull_shim\b/g, "full shim")
+    .replace(/\bfull_knob\b/g, "full knob")
+    .replace(/\bpromote-coupon\b/g, "Promote Winning Coupon");
+}
+
+function renderReadinessFromBuild(build) {
+  document.getElementById("stage-title").textContent = `${humanTemplateName(build.template_name)} · ${build.build_id}`;
+  const guidance = cleanProse(build.next_step);
+  document.getElementById("stage-next").textContent = guidance;
+
+  const gatePill = document.getElementById("pill-cad-gate");
+  gatePill.className = badgeClass(build.all_gates_passed);
+  gatePill.textContent = build.all_gates_passed ? "ALL GATES PASS" : "GATE FAILED";
+
+  const fitPill = document.getElementById("pill-fit-readiness");
+  fitPill.className = badgeClass(build.fit_readiness);
+  fitPill.textContent = build.fit_readiness.replace(/_/g, " ");
+
+  const alerts = document.getElementById("plan-alerts");
+  const nodes = [];
+  for (const m of build.print_condition_mismatches || []) {
+    nodes.push(el("div", { className: "notice warn", text: cleanProse(`Print condition mismatch: ${m}`) }));
+  }
+  for (const g of build.geometry_mismatches || []) {
+    nodes.push(el("div", { className: "notice warn", text: cleanProse(`Geometry mismatch: ${g}`) }));
+  }
+  const hasBindingGuidance = /binding risk/i.test(guidance);
+  for (const w of (build.clearance_plan && build.clearance_plan.warnings) || []) {
+    if (!build.source_coupon_trial_id) {
+      if (hasBindingGuidance && /binding risk/i.test(w)) {
+        continue;
+      }
+      nodes.push(el("div", { className: "notice warn", text: cleanProse(w) }));
+    }
+  }
+  alerts.replaceChildren(...nodes);
+}
+
+function renderArtifacts(build) {
+  const bar = document.getElementById("artifact-bar");
+  if (!build || !build.artifacts.length) {
+    bar.classList.add("hidden");
+    bar.replaceChildren();
+    return;
+  }
+  bar.classList.remove("hidden");
+
+  const activeArt = build.artifacts.find((a) => a.label === state.activeArtifactLabel) || build.artifacts[0];
+  const tabs = build.artifacts.map((art) => {
+    const dimLabel = art.shim_thickness_mm !== null
+      ? `${art.shim_thickness_mm.toFixed(2)} mm`
+      : `Ø${art.bore_diameter_mm.toFixed(2)} mm`;
+    return el(
+      "button",
+      {
+        type: "button",
+        className: `variant-tab ${art.label === activeArt.label ? "selected" : ""}`,
+        onClick: () => loadArtifactPreview(build, art),
+      },
+      [
+        el("span", { className: badgeClass(art.gate_report.passed), text: art.gate_report.passed ? "OK" : "FAIL" }),
+        `${art.label} (${dimLabel})`,
+      ]
+    );
+  });
+
+  const downloads = [];
+  if (activeArt.stl_url) {
+    downloads.push(el("a", { className: "dl-btn", href: activeArt.stl_url, download: "" }, [iconDownload(), `${activeArt.label}.stl`]));
+  }
+  if (activeArt.step_url) {
+    downloads.push(el("a", { className: "dl-btn", href: activeArt.step_url, download: "" }, [iconDownload(), `${activeArt.label}.step`]));
+  }
+  if (build.manifest_url) {
+    downloads.push(el("a", { className: "dl-btn", href: build.manifest_url, download: "" }, [iconDownload(), "manifest.json"]));
+  }
+
+  bar.replaceChildren(
+    el("div", { className: "variant-tabs" }, tabs),
+    el("div", { className: "download-group" }, downloads)
+  );
+}
+
+function breakableSlug(slug) {
+  const parts = String(slug || "").split("_");
+  const nodes = [];
+  parts.forEach((p, idx) => {
+    nodes.push(document.createTextNode(idx < parts.length - 1 ? `${p}_` : p));
+    if (idx < parts.length - 1) {
+      nodes.push(document.createElement("wbr"));
+    }
+  });
+  return nodes;
+}
+
+function renderGateCertificate(artifact) {
+  const sheet = document.getElementById("gate-sheet");
+  const wrap = document.getElementById("gate-table-wrap");
+  const meshStrip = document.getElementById("mesh-badge-strip");
+  if (!artifact) {
+    sheet.classList.add("hidden");
+    return;
+  }
+  sheet.classList.remove("hidden");
+  document.getElementById("gate-title").textContent = `Pre-Print Verification Certificate — ${artifact.label}`;
+
+  const mc = artifact.gate_report.mesh_check;
+  meshStrip.replaceChildren(
+    el("span", { className: badgeClass(mc.is_watertight), text: mc.is_watertight ? "WATERTIGHT" : "OPEN MESH" }),
+    el("span", { className: badgeClass(mc.is_volume), text: `${mc.volume_mm3.toFixed(1)} mm³` }),
+    el("span", { className: "metric-chip", text: `${mc.triangle_count} tris (${mc.engine})` })
+  );
+
+  const thead = el("thead", {}, [
+    el("tr", {}, [
+      el("th", { text: "Check" }),
+      el("th", { text: "Status" }),
+      el("th", { text: "Measured / Actual" }),
+      el("th", { text: "Required Specification" }),
+    ]),
+  ]);
+
+  const rows = artifact.gate_report.feature_checks.map((fc) =>
+    el("tr", {}, [
+      el("td", { className: "mono cell-check" }, breakableSlug(fc.name)),
+      el("td", { className: "cell-status" }, [el("span", { className: badgeClass(fc.passed), text: fc.passed ? "PASS" : "FAIL" })]),
+      el("td", { className: "mono cell-actual", "data-label": "Actual", text: fc.actual }),
+      el("td", { className: "mono cell-expected", "data-label": "Required", text: fc.expected }),
+    ])
+  );
+  rows.push(
+    el("tr", {}, [
+      el("td", { className: "mono cell-check" }, breakableSlug("mesh_bounding_box")),
+      el("td", { className: "cell-status" }, [el("span", { className: badgeClass(mc.bbox_within_tolerance), text: mc.bbox_within_tolerance ? "PASS" : "FAIL" })]),
+      el("td", { className: "mono cell-actual", "data-label": "Actual", text: `${mc.bbox_mm[0].toFixed(2)} × ${mc.bbox_mm[1].toFixed(2)} × ${mc.bbox_mm[2].toFixed(2)} mm` }),
+      el("td", { className: "mono cell-expected", "data-label": "Required", text: `${mc.expected_bbox_mm[0].toFixed(2)} × ${mc.expected_bbox_mm[1].toFixed(2)} × ${mc.expected_bbox_mm[2].toFixed(2)} mm` }),
+    ])
+  );
+
+  wrap.replaceChildren(el("table", { className: "data-table" }, [thead, el("tbody", {}, rows)]));
 }
 
 async function loadArtifactPreview(build, artifact) {
   state.activeBuild = build;
+  state.activePlan = build.clearance_plan;
   state.activeArtifactLabel = artifact.label;
-  document.getElementById("viewer-title").textContent = `${build.template_name} · ${artifact.label}`;
-  const b = artifact.gate_report.mesh_check.bbox_mm;
-  document.getElementById("viewer-meta").textContent =
-    `BBox: ${b[0].toFixed(2)} × ${b[1].toFixed(2)} × ${b[2].toFixed(2)} mm · ` +
-    `Volume: ${artifact.gate_report.mesh_check.volume_mm3.toFixed(1)} mm³ · ` +
-    `Engine: ${artifact.gate_report.mesh_check.engine}`;
 
+  renderReadinessFromBuild(build);
+  renderToleranceGauge(build.clearance_plan, build.template_name);
   renderArtifacts(build);
-  renderGateDetails(artifact);
+  renderGateCertificate(artifact);
+  updateWorkflowStepper();
+  syncTrialRail();
+
+  const b = artifact.gate_report.mesh_check.bbox_mm;
+  document.getElementById("viewer-title").textContent = `3D Inspection Plate — ${artifact.label}`;
+  document.getElementById("viewer-meta").textContent =
+    `BBox ${b[0].toFixed(2)} × ${b[1].toFixed(2)} × ${b[2].toFixed(2)} mm · Orientation: ${build.intended_print_orientation} · Drag to orbit, scroll to zoom`;
 
   if (artifact.stl_url) {
     const resp = await fetch(artifact.stl_url);
@@ -204,236 +855,236 @@ async function loadArtifactPreview(build, artifact) {
   }
 }
 
-/* ---------- UI Rendering Helpers ---------- */
+/* ---------- Contextual Stage-3 Trial Rail & Stage-4 Promotion ---------- */
 
-function badgeClass(readinessOrPass) {
-  if (readinessOrPass === true || readinessOrPass === "PASS" || readinessOrPass === "READY_FROM_COUPON" || readinessOrPass === "READY_WORST_CASE_CLEAR") {
-    return "badge ok";
-  }
-  if (readinessOrPass === "COUPON_REQUIRED" || readinessOrPass === "NEEDS_ADJUSTMENT") {
-    return "badge warn";
-  }
-  return "badge err";
-}
-
-function renderPlanSummary(plan, templateName) {
-  const box = document.getElementById("plan-summary");
-  box.classList.remove("hidden");
-  const rows = [
-    el("div", { className: "kv-line", text: `Interface: ${plan.interface_name} (${plan.basis})` }),
-    el("div", { className: "kv-line", text: plan.sign_convention }),
-  ];
-  if (templateName === "cradle_shim") {
-    rows.push(
-      el("div", { className: "kv-line", text: `Nominal shim: ${plan.nominal_shim_thickness_mm.toFixed(2)} mm | C_min=${plan.remaining_clearance_min_mm.toFixed(2)} mm | C_max=${plan.remaining_clearance_max_mm.toFixed(2)} mm` }),
-      el("div", { className: "kv-line", text: `Width: ${plan.shim_width_mm.toFixed(2)} mm (L_min=${plan.lateral_clearance_min_mm.toFixed(2)} mm) | Height: ${plan.shim_height_mm.toFixed(2)} mm (M_min=${plan.depth_margin_min_mm.toFixed(2)} mm)` })
-    );
-  } else {
-    rows.push(
-      el("div", { className: "kv-line", text: `Nominal bore: ${plan.nominal_bore_diameter_mm.toFixed(2)} mm | flat: ${plan.nominal_bore_flat_thickness_mm.toFixed(2)} mm | C_min=${plan.bore_clearance_min_mm.toFixed(2)} mm` }),
-      el("div", { className: "kv-line", text: `Bore depth: ${plan.bore_depth_mm.toFixed(2)} mm | Top cap: ${plan.top_cap_thickness_mm.toFixed(2)} mm | Min radial wall: ${plan.outer_wall_min_mm.toFixed(2)} mm` })
-    );
-  }
-  for (const r of plan.blocking_reasons || []) {
-    rows.push(el("div", { className: "banner err", text: `BLOCKED: ${r}` }));
-  }
-  for (const w of plan.warnings || []) {
-    rows.push(el("div", { className: "banner warn", text: w }));
-  }
-  box.replaceChildren(...rows);
-}
-
-function renderArtifacts(build) {
-  const list = document.getElementById("artifact-list");
-  if (!build) {
-    list.replaceChildren();
-    return;
-  }
-  const nodes = build.artifacts.map((art) => {
-    const dimText = art.shim_thickness_mm !== null
-      ? `S=${art.shim_thickness_mm.toFixed(2)} mm`
-      : `B=${art.bore_diameter_mm.toFixed(2)} mm, F=${art.bore_flat_thickness_mm.toFixed(2)} mm`;
-    const links = [
-      el("button", {
-        type: "button",
-        className: "btn small",
-        text: "Preview 3D",
-        onClick: () => loadArtifactPreview(build, art),
-      }),
-    ];
-    if (art.stl_url) {
-      links.push(el("a", { className: "dl-link", href: art.stl_url, download: "", text: ".stl" }));
-    }
-    if (art.step_url) {
-      links.push(el("a", { className: "dl-link", href: art.step_url, download: "", text: ".step" }));
-    }
-    if (build.manifest_url) {
-      links.push(el("a", { className: "dl-link", href: build.manifest_url, download: "", text: "manifest" }));
-    }
-    return el(
-      "div",
-      { className: `artifact-row ${state.activeArtifactLabel === art.label ? "selected" : ""}` },
-      [
-        el("div", {}, [
-          el("span", { className: badgeClass(art.gate_report.passed), text: art.gate_report.passed ? "GATE PASS" : "GATE FAIL" }),
-          " ",
-          el("strong", { text: art.label }),
-          " ",
-          el("span", { className: "kv-line", text: `(${art.role}, ${dimText})` }),
-        ]),
-        el("div", { className: "artifact-links" }, links),
-      ]
-    );
-  });
-  list.replaceChildren(...nodes);
-}
-
-function renderGateDetails(artifact) {
-  const box = document.getElementById("gate-details");
-  box.classList.remove("hidden");
-  const lines = [
-    el("h3", { text: `CAD & Mesh Gate Checks — ${artifact.label}` }),
-  ];
-  for (const fc of artifact.gate_report.feature_checks) {
-    lines.push(
-      el("div", { className: "kv-line" }, [
-        el("span", { className: badgeClass(fc.passed), text: fc.passed ? "PASS" : "FAIL" }),
-        ` ${fc.name}: ${fc.actual} (expected ${fc.expected})`,
-      ])
-    );
-  }
-  const mc = artifact.gate_report.mesh_check;
-  lines.push(
-    el("div", {
-      className: "kv-line",
-      text: `Mesh (${mc.engine}): watertight=${mc.is_watertight}, volume=${mc.is_volume}, bbox_ok=${mc.bbox_within_tolerance}, tris=${mc.triangle_count}`,
-    })
-  );
-  box.replaceChildren(...lines);
-}
-
-function syncTrialSelectors() {
+function syncTrialRail() {
+  const sec = document.getElementById("rail-trial-section");
   const buildSel = document.getElementById("trial-build-select");
   const varSel = document.getElementById("trial-variant-select");
   const orientInput = document.getElementById("trial-orientation");
+  const promoteBox = document.getElementById("promote-callout");
 
-  const prevBuild = buildSel.value;
+  if (!state.builds.length) {
+    sec.classList.add("hidden");
+    return;
+  }
+  sec.classList.remove("hidden");
+
+  const preferredId = state.activeBuild ? state.activeBuild.build_id : state.builds[0].build_id;
   buildSel.replaceChildren(
     ...state.builds.map((b) =>
       el("option", { value: b.build_id, text: `${b.build_id} (${b.template_name})` })
     )
   );
-  if (prevBuild && state.builds.some((b) => b.build_id === prevBuild)) {
-    buildSel.value = prevBuild;
+  if (state.builds.some((b) => b.build_id === preferredId)) {
+    buildSel.value = preferredId;
   }
+  updateVariantOptions();
 
   const chosen = state.builds.find((b) => b.build_id === buildSel.value);
-  varSel.replaceChildren();
   if (chosen) {
-    orientInput.placeholder = chosen.intended_print_orientation;
-    for (const art of chosen.artifacts) {
-      const short = art.role === "coupon" ? art.label.replace(/^coupon_/, "") : art.label;
-      varSel.appendChild(
-        el("option", {
-          value: JSON.stringify({ role: art.role, variant: short }),
-          text: `${art.role}: ${short}`,
+    orientInput.placeholder = `Auto (${chosen.intended_print_orientation})`;
+    document.getElementById("trial-context-note").textContent =
+      `Log bench fit for ${chosen.build_id} (${chosen.intended_print_orientation}). Passing coupons unlock full-part promotion.`;
+
+    const winningCoupons = state.trials.filter(
+      (t) =>
+        t.part_build_id === chosen.build_id &&
+        t.artifact_role === "coupon" &&
+        t.verdict === "PASS" &&
+        !t.legacy_unvalidated
+    );
+    if (winningCoupons.length > 0) {
+      const latestWin = winningCoupons[winningCoupons.length - 1];
+      promoteBox.classList.remove("hidden");
+      promoteBox.replaceChildren(
+        el("div", {
+          text: `Winning coupon recorded: ${latestWin.variant_label} (${latestWin.id}, ${latestWin.material}, ${latestWin.print_orientation}).`,
+        }),
+        el("button", {
+          type: "button",
+          className: "btn primary full",
+          text: `Promote ${latestWin.variant_label} → Full Part`,
+          onClick: () => handlePromote(latestWin.id),
         })
       );
+    } else {
+      promoteBox.classList.add("hidden");
+      promoteBox.replaceChildren();
     }
   }
 }
 
-function renderHistory(report) {
-  const repBox = document.getElementById("trial-report-summary");
-  repBox.replaceChildren(
-    el("div", {
-      className: "kv-line",
-      text: `Builds: ${report.total_builds} · Coupon trials: ${report.total_coupon_trials} · Full-part trials: ${report.total_full_part_trials}`,
-    }),
-    el("div", {
-      className: "kv-line",
-      text: `Matched discrepancies: ${report.coupon_to_full_part_discrepancies} · Condition-drift failures: ${report.mismatched_condition_failures}`,
-    })
-  );
+function updateVariantOptions() {
+  const buildSel = document.getElementById("trial-build-select");
+  const varSel = document.getElementById("trial-variant-select");
+  const chosen = state.builds.find((b) => b.build_id === buildSel.value);
+  varSel.replaceChildren();
+  if (!chosen) return;
+  for (const art of chosen.artifacts) {
+    const short = art.role === "coupon" ? art.label.replace(/^coupon_/, "") : art.label;
+    varSel.appendChild(
+      el("option", {
+        value: JSON.stringify({ role: art.role, variant: short }),
+        text: `${art.role}: ${short}`,
+      })
+    );
+  }
+}
 
-  const buildsBox = document.getElementById("builds-list");
-  buildsBox.replaceChildren(
-    el("h3", { text: "Recent Builds" }),
-    ...state.builds.map((b) =>
-      el("div", { className: "history-item" }, [
-        el("div", {}, [
-          el("span", { className: badgeClass(b.fit_readiness), text: b.fit_readiness }),
-          " ",
-          el("strong", { text: b.build_id }),
-          ` · ${b.template_name} v${b.template_version}`,
-        ]),
-        el("div", { className: "kv-line", text: b.next_step }),
-        el("div", { className: "actions" }, [
-          el("button", {
-            type: "button",
-            className: "btn small",
-            text: "Inspect Build",
-            onClick: () => {
-              if (b.artifacts.length > 0) {
-                loadArtifactPreview(b, b.artifacts[0]);
-              }
-            },
-          }),
-        ]),
+/* ---------- Secondary Fit History View ---------- */
+
+function renderHistoryView() {
+  const report = state.report || {
+    total_builds: 0,
+    total_coupon_trials: 0,
+    total_full_part_trials: 0,
+    coupon_to_full_part_discrepancies: 0,
+    mismatched_condition_failures: 0,
+    paired_outcomes: [],
+  };
+
+  document.getElementById("history-count").textContent = String(state.builds.length + state.trials.length);
+
+  const kpis = [
+    ["Saved Builds", report.total_builds],
+    ["Coupon Trials", report.total_coupon_trials],
+    ["Full-Part Trials", report.total_full_part_trials],
+    ["Matched Discrepancies", report.coupon_to_full_part_discrepancies],
+    ["Condition-Drift Failures", report.mismatched_condition_failures],
+  ];
+  document.getElementById("history-kpi-row").replaceChildren(
+    ...kpis.map(([label, val]) =>
+      el("div", { className: "kpi-cell" }, [
+        el("div", { className: "kpi-label", text: label }),
+        el("div", { className: "kpi-value", text: String(val) }),
       ])
     )
   );
 
-  const trialsBox = document.getElementById("trials-list");
-  trialsBox.replaceChildren(
-    el("h3", { text: "Recorded Print Trials" }),
-    ...state.trials.slice().reverse().map((t) => {
-      const children = [
-        el("div", {}, [
-          el("span", { className: badgeClass(t.verdict), text: t.verdict }),
-          " ",
-          el("strong", { text: `${t.artifact_role}:${t.variant_label}` }),
-          ` (${t.id})`,
-        ]),
-        el("div", {
-          className: "kv-line",
-          text: `Build ${t.part_build_id} · ${t.material} · ${t.print_orientation} · seats=${t.seats_fully}, no_play=${t.play_removed}, hand_ok=${t.removable_by_hand}`,
-        }),
+  const pairedWrap = document.getElementById("paired-table-wrap");
+  if (!report.paired_outcomes || !report.paired_outcomes.length) {
+    pairedWrap.replaceChildren(
+      el("p", {
+        className: "helper-text",
+        text: "No paired full-part trials recorded yet. Promote a passing coupon and record the installed full-part outcome to populate this table.",
+      })
+    );
+  } else {
+    const thead = el("thead", {}, [
+      el("tr", {}, [
+        el("th", { text: "Full-Part Trial" }),
+        el("th", { text: "Source Coupon" }),
+        el("th", { text: "Verdict" }),
+        el("th", { text: "Condition / Geometry Drift" }),
+      ]),
+    ]);
+    const rows = report.paired_outcomes.map((p) => {
+      const drifts = [
+        ...(p.recorded_trial_condition_mismatches || []),
+        ...(p.geometry_mismatches || []),
       ];
-      if (t.artifact_role === "coupon" && t.verdict === "PASS" && !t.legacy_unvalidated) {
-        children.push(
-          el("div", { className: "actions" }, [
+      return el("tr", {}, [
+        el("td", { className: "mono", text: `${p.full_part_trial_id} (${p.full_part_build_id})` }),
+        el("td", { className: "mono", text: p.source_coupon_trial_id ? `${p.source_coupon_variant} (${p.source_coupon_trial_id})` : "None" }),
+        el("td", {}, [el("span", { className: badgeClass(p.full_part_verdict), text: p.full_part_verdict })]),
+        el("td", { className: "mono", text: drifts.length ? drifts.join("; ") : "Matched" }),
+      ]);
+    });
+    pairedWrap.replaceChildren(el("table", { className: "data-table" }, [thead, el("tbody", {}, rows)]));
+  }
+
+  const trialsBox = document.getElementById("trials-list");
+  if (!state.trials.length) {
+    trialsBox.replaceChildren(el("p", { className: "helper-text", text: "No print trials recorded yet." }));
+  } else {
+    trialsBox.replaceChildren(
+      ...state.trials.slice().reverse().map((t) => {
+        const actions = [];
+        if (t.artifact_role === "coupon" && t.verdict === "PASS" && !t.legacy_unvalidated) {
+          actions.push(
             el("button", {
               type: "button",
-              className: "btn small",
-              text: "Promote Winning Coupon → Full Part",
-              onClick: () => handlePromote(t.id),
+              className: "btn tiny",
+              text: "Promote",
+              onClick: async () => {
+                setView("workbench");
+                await handlePromote(t.id);
+              },
+            })
+          );
+        }
+        return el("div", { className: "record-row" }, [
+          el("div", { className: "record-main" }, [
+            el("div", {}, [
+              el("span", { className: badgeClass(t.verdict), text: t.verdict }),
+              " ",
+              el("strong", { text: `${t.artifact_role}: ${t.variant_label}` }),
+            ]),
+            el("div", {
+              className: "record-meta",
+              text: `${t.id} · ${t.part_build_id} · ${t.material} · ${t.print_orientation}`,
             }),
-          ])
-        );
-      }
-      return el("div", { className: "history-item" }, children);
-    })
-  );
+          ]),
+          el("div", {}, actions),
+        ]);
+      })
+    );
+  }
 
-  syncTrialSelectors();
-}
-
-async function refreshState() {
-  const data = await apiJson("/api/state");
-  const p = data.printer_profile;
-  document.getElementById("printer-pill").textContent =
-    `${p.name} · nozzle ${p.nozzle_diameter_mm} mm · u_print ±${p.u_print_mm} mm · min wall ${Math.max(2 * p.nozzle_diameter_mm, p.min_wall_perimeters * p.nozzle_diameter_mm, p.min_wall_mm).toFixed(1)} mm`;
-  state.builds = data.builds;
-  state.trials = data.trials;
-  renderHistory(data.trial_report);
-
-  if (!state.activeBuild && state.builds.length > 0 && state.builds[0].artifacts.length > 0) {
-    loadArtifactPreview(state.builds[0], state.builds[0].artifacts[0]);
+  const buildsBox = document.getElementById("builds-list");
+  if (!state.builds.length) {
+    buildsBox.replaceChildren(el("p", { className: "helper-text", text: "No builds compiled yet." }));
+  } else {
+    buildsBox.replaceChildren(
+      ...state.builds.map((b) =>
+        el("div", { className: "record-row" }, [
+          el("div", { className: "record-main" }, [
+            el("div", {}, [
+              el("span", { className: badgeClass(b.fit_readiness), text: b.fit_readiness.replace(/_/g, " ") }),
+              " ",
+              el("strong", { text: `${b.build_id} (${b.template_name} v${b.template_version})` }),
+            ]),
+            el("div", { className: "record-meta", text: b.next_step }),
+          ]),
+          el("button", {
+            type: "button",
+            className: "btn tiny",
+            text: "Open in Workbench",
+            onClick: () => {
+              setView("workbench");
+              if (b.artifacts.length > 0) loadArtifactPreview(b, b.artifacts[0]);
+            },
+          }),
+        ])
+      )
+    );
   }
 }
 
-/* ---------- Form Parsing & Event Wiring ---------- */
+function setView(viewName) {
+  state.view = viewName;
+  document.getElementById("view-workbench").classList.toggle("hidden", viewName !== "workbench");
+  document.getElementById("view-history").classList.toggle("hidden", viewName !== "history");
+  document.getElementById("nav-workbench").classList.toggle("active", viewName === "workbench");
+  document.getElementById("nav-history").classList.toggle("active", viewName === "history");
+}
+
+function setTemplate(tpl) {
+  state.template = tpl;
+  const isShim = tpl === "cradle_shim";
+  document.getElementById("tab-shim").classList.toggle("active", isShim);
+  document.getElementById("tab-shim").setAttribute("aria-selected", String(isShim));
+  document.getElementById("tab-knob").classList.toggle("active", !isShim);
+  document.getElementById("tab-knob").setAttribute("aria-selected", String(!isShim));
+  document.getElementById("form-shim").classList.toggle("hidden", !isShim);
+  document.getElementById("form-knob").classList.toggle("hidden", isShim);
+  document.getElementById("sign-rule-box").textContent = isShim
+    ? "Remaining clearance C = gap − shim thickness. Thicker shim tightens fit."
+    : "Bore clearance C = printed bore − shaft diameter. Larger bore loosens fit.";
+}
+
+/* ---------- API Payload & Action Handlers ---------- */
 
 function readFormNumbers(form, fields) {
   const out = {};
@@ -473,42 +1124,127 @@ function knobPayload(includeCouponsOnly) {
   return readFormNumbers(form, fields);
 }
 
+async function runPlan(templateName) {
+  const url = templateName === "cradle_shim" ? "/api/plan/shim" : "/api/plan/knob";
+  const body = templateName === "cradle_shim" ? shimPayload(false) : knobPayload(false);
+  const plan = await apiJson(url, { method: "POST", body: JSON.stringify(body) });
+  state.activePlan = plan;
+  if (!state.activeBuild || state.activeBuild.template_name !== templateName) {
+    renderReadinessFromPlan(plan, templateName);
+  }
+  renderToleranceGauge(plan, templateName);
+  updateWorkflowStepper();
+  return plan;
+}
+
 async function handlePromote(trialId) {
   try {
-    setBanner("warn", `Promoting coupon trial ${trialId}...`);
+    setBanner("warn", `Promoting winning coupon trial ${trialId}...`);
     const manifest = await apiJson("/api/promote", {
       method: "POST",
       body: JSON.stringify({ trial_id: trialId }),
     });
     setBanner(
       manifest.fit_readiness === "READY_FROM_COUPON" ? "ok" : "warn",
-      `${manifest.build_id} (${manifest.fit_readiness}): ${manifest.next_step}`
+      `Promoted ${manifest.build_id} (${manifest.fit_readiness.replace(/_/g, " ")}).`
     );
-    await refreshState();
-    if (manifest.artifacts.length > 0) {
-      await loadArtifactPreview(manifest, manifest.artifacts[0]);
-    }
+    await refreshState(manifest.build_id);
   } catch (err) {
-    setBanner("err", `Promote failed: ${err.message}`);
+    setBanner("err", `Promotion failed: ${err.message}`);
+  }
+}
+
+async function refreshState(focusBuildId = null) {
+  const data = await apiJson("/api/state");
+  const p = data.printer_profile;
+  const effWall = Math.max(2 * p.nozzle_diameter_mm, p.min_wall_perimeters * p.nozzle_diameter_mm, p.min_wall_mm);
+  document.getElementById("printer-pill").textContent =
+    `${p.material} · ${p.nozzle_diameter_mm} mm nozzle · u_print ±${p.u_print_mm} mm · min wall ${effWall.toFixed(1)} mm`;
+
+  state.builds = data.builds;
+  state.trials = data.trials;
+  state.report = data.trial_report;
+
+  renderHistoryView();
+  syncTrialRail();
+
+  const target = focusBuildId
+    ? state.builds.find((b) => b.build_id === focusBuildId)
+    : (state.activeBuild
+      ? state.builds.find((b) => b.build_id === state.activeBuild.build_id)
+      : state.builds[0]);
+
+  if (target && target.artifacts.length > 0) {
+    const art = target.artifacts.find((a) => a.label === state.activeArtifactLabel) || target.artifacts[0];
+    await loadArtifactPreview(target, art);
+  } else {
+    await runPlan(state.template);
+    renderStl();
   }
 }
 
 function setupEvents() {
+  document.getElementById("nav-workbench").addEventListener("click", () => setView("workbench"));
+  document.getElementById("nav-history").addEventListener("click", () => setView("history"));
+  document.getElementById("btn-back-workbench").addEventListener("click", () => setView("workbench"));
+
+  // Workflow rail click jumps cleanly to the right section
+  document.getElementById("step-1").addEventListener("click", () => {
+    setView("workbench");
+    document.getElementById(state.template === "cradle_shim" ? "shim-opening" : "knob-shaft-d").focus();
+  });
+  document.getElementById("step-2").addEventListener("click", () => {
+    setView("workbench");
+    document.getElementById("stl-canvas").scrollIntoView({ behavior: "smooth", block: "center" });
+  });
+  document.getElementById("step-3").addEventListener("click", () => {
+    setView("workbench");
+    const sec = document.getElementById("rail-trial-section");
+    if (!sec.classList.contains("hidden")) {
+      sec.scrollIntoView({ behavior: "smooth", block: "center" });
+    } else {
+      setBanner("warn", "Build coupons in Step 2 first so you have a build ID to log a physical trial against.");
+    }
+  });
+  document.getElementById("step-4").addEventListener("click", () => {
+    setView("history");
+  });
+
   for (const btn of [document.getElementById("tab-shim"), document.getElementById("tab-knob")]) {
-    btn.addEventListener("click", () => {
-      state.template = btn.dataset.template;
-      document.getElementById("tab-shim").classList.toggle("active", state.template === "cradle_shim");
-      document.getElementById("tab-knob").classList.toggle("active", state.template === "d_shaft_knob");
-      document.getElementById("form-shim").classList.toggle("hidden", state.template !== "cradle_shim");
-      document.getElementById("form-knob").classList.toggle("hidden", state.template !== "d_shaft_knob");
+    btn.addEventListener("click", async () => {
+      setTemplate(btn.dataset.template);
+      state.activeBuild = null;
+      state.activeArtifactLabel = null;
+      state.mesh = null;
+      document.getElementById("artifact-bar").classList.add("hidden");
+      document.getElementById("gate-sheet").classList.add("hidden");
+      renderStl();
+      try {
+        await runPlan(state.template);
+        setBanner("", "");
+      } catch (err) {
+        setBanner("err", err.message);
+      }
     });
   }
 
+  // Update primary build button label when coupons_only toggles
+  document.getElementById("shim-coupons-only").addEventListener("change", (e) => {
+    document.getElementById("btn-build-shim").textContent = e.target.checked
+      ? "Build & Gate Coupons"
+      : "Build Coupons + Full Shim";
+  });
+  document.getElementById("knob-coupons-only").addEventListener("change", (e) => {
+    document.getElementById("btn-build-knob").textContent = e.target.checked
+      ? "Build & Gate Coupons"
+      : "Build Coupons + Full Knob";
+  });
+
   document.getElementById("btn-plan-shim").addEventListener("click", async () => {
     try {
-      const plan = await apiJson("/api/plan/shim", { method: "POST", body: JSON.stringify(shimPayload(false)) });
-      renderPlanSummary(plan, "cradle_shim");
-      setBanner(plan.feasible ? (plan.binding_risk ? "warn" : "ok") : "err", plan.feasible ? "Cradle shim clearance plan computed." : "Cradle shim blocked — see reasons below.");
+      state.activeBuild = null;
+      const plan = await runPlan("cradle_shim");
+      setBanner(plan.feasible ? "ok" : "err", plan.feasible ? "Updated signed clearance intervals." : "Plan blocked — see details below.");
     } catch (err) {
       setBanner("err", err.message);
     }
@@ -516,25 +1252,25 @@ function setupEvents() {
 
   document.getElementById("form-shim").addEventListener("submit", async (e) => {
     e.preventDefault();
+    const btn = document.getElementById("btn-build-shim");
+    btn.disabled = true;
     try {
-      setBanner("warn", "Compiling cradle_shim via build123d & running cad_gate...");
+      setBanner("warn", "Compiling cradle_shim B-rep geometry and running cad_gate...");
       const manifest = await apiJson("/api/build/shim", { method: "POST", body: JSON.stringify(shimPayload(true)) });
-      renderPlanSummary(manifest.clearance_plan, "cradle_shim");
-      setBanner(manifest.all_gates_passed ? (manifest.fit_readiness === "COUPON_REQUIRED" ? "warn" : "ok") : "err", `${manifest.build_id} (${manifest.fit_readiness}): ${manifest.next_step}`);
-      await refreshState();
-      if (manifest.artifacts.length > 0) {
-        await loadArtifactPreview(manifest, manifest.artifacts[0]);
-      }
+      setBanner(manifest.all_gates_passed ? "ok" : "err", `Built ${manifest.build_id} (${manifest.artifacts.length} artifacts).`);
+      await refreshState(manifest.build_id);
     } catch (err) {
       setBanner("err", err.message);
+    } finally {
+      btn.disabled = false;
     }
   });
 
   document.getElementById("btn-plan-knob").addEventListener("click", async () => {
     try {
-      const plan = await apiJson("/api/plan/knob", { method: "POST", body: JSON.stringify(knobPayload(false)) });
-      renderPlanSummary(plan, "d_shaft_knob");
-      setBanner(plan.feasible ? (plan.binding_risk ? "warn" : "ok") : "err", plan.feasible ? "D-shaft knob clearance plan computed." : "D-shaft knob blocked — see reasons below.");
+      state.activeBuild = null;
+      const plan = await runPlan("d_shaft_knob");
+      setBanner(plan.feasible ? "ok" : "err", plan.feasible ? "Updated signed D-bore clearance intervals." : "Plan blocked — see details below.");
     } catch (err) {
       setBanner("err", err.message);
     }
@@ -542,21 +1278,21 @@ function setupEvents() {
 
   document.getElementById("form-knob").addEventListener("submit", async (e) => {
     e.preventDefault();
+    const btn = document.getElementById("btn-build-knob");
+    btn.disabled = true;
     try {
-      setBanner("warn", "Compiling d_shaft_knob via build123d & running cross-section bore gate...");
+      setBanner("warn", "Compiling d_shaft_knob B-rep geometry and running cross-section bore gate...");
       const manifest = await apiJson("/api/build/knob", { method: "POST", body: JSON.stringify(knobPayload(true)) });
-      renderPlanSummary(manifest.clearance_plan, "d_shaft_knob");
-      setBanner(manifest.all_gates_passed ? (manifest.fit_readiness === "COUPON_REQUIRED" ? "warn" : "ok") : "err", `${manifest.build_id} (${manifest.fit_readiness}): ${manifest.next_step}`);
-      await refreshState();
-      if (manifest.artifacts.length > 0) {
-        await loadArtifactPreview(manifest, manifest.artifacts[0]);
-      }
+      setBanner(manifest.all_gates_passed ? "ok" : "err", `Built ${manifest.build_id} (${manifest.artifacts.length} artifacts).`);
+      await refreshState(manifest.build_id);
     } catch (err) {
       setBanner("err", err.message);
+    } finally {
+      btn.disabled = false;
     }
   });
 
-  document.getElementById("trial-build-select").addEventListener("change", syncTrialSelectors);
+  document.getElementById("trial-build-select").addEventListener("change", updateVariantOptions);
 
   document.getElementById("form-trial").addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -579,12 +1315,13 @@ function setupEvents() {
       };
       const trial = await apiJson("/api/trials", { method: "POST", body: JSON.stringify(body) });
       setBanner("ok", `Recorded ${trial.artifact_role} trial ${trial.id} (${trial.verdict}, ${trial.print_orientation}).`);
-      await refreshState();
+      await refreshState(trial.part_build_id);
     } catch (err) {
       setBanner("err", `Trial rejected: ${err.message}`);
     }
   });
 
+  // 3D viewport camera controls & presets
   const canvas = document.getElementById("stl-canvas");
   canvas.addEventListener("mousedown", (e) => {
     state.cam.dragging = true;
@@ -594,8 +1331,13 @@ function setupEvents() {
   window.addEventListener("mouseup", () => { state.cam.dragging = false; });
   window.addEventListener("mousemove", (e) => {
     if (!state.cam.dragging) return;
+    if (state.cam.animFrame) {
+      cancelAnimationFrame(state.cam.animFrame);
+      state.cam.animFrame = 0;
+    }
+    setActiveCamPreset(null);
     state.cam.yaw += (e.clientX - state.cam.lastX) * 0.01;
-    state.cam.pitch = Math.max(-1.4, Math.min(1.4, state.cam.pitch + (e.clientY - state.cam.lastY) * 0.01));
+    state.cam.pitch = Math.max(-1.45, Math.min(1.45, state.cam.pitch + (e.clientY - state.cam.lastY) * 0.01));
     state.cam.lastX = e.clientX;
     state.cam.lastY = e.clientY;
     renderStl();
@@ -605,11 +1347,25 @@ function setupEvents() {
     state.cam.zoom = Math.max(0.4, Math.min(3.0, state.cam.zoom * (e.deltaY > 0 ? 0.92 : 1.08)));
     renderStl();
   }, { passive: false });
+
+  document.getElementById("cam-iso").addEventListener("click", () => {
+    animateCameraTo(0.68, 0.46, 1.0, "iso");
+  });
+  document.getElementById("cam-top").addEventListener("click", () => {
+    animateCameraTo(0.0, 1.56, 1.0, "top");
+  });
+  document.getElementById("cam-front").addEventListener("click", () => {
+    animateCameraTo(0.0, 0.0, 1.0, "front");
+  });
   document.getElementById("btn-reset-cam").addEventListener("click", () => {
-    state.cam.yaw = 0.65;
-    state.cam.pitch = 0.48;
-    state.cam.zoom = 1.0;
+    animateCameraTo(0.68, 0.46, 1.0, "iso");
+  });
+
+  window.addEventListener("resize", () => {
     renderStl();
+    if (state.activePlan) {
+      renderToleranceGauge(state.activePlan, state.template);
+    }
   });
 }
 
