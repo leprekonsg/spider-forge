@@ -1,0 +1,25 @@
+{
+  "part_type": "cradle_shim",
+  "description": "Top-down desk phone cradle photographed next to a metric ruler",
+  "charging_required": false,
+  "dimensions": [
+    {
+      "key": "usable_opening_mm",
+      "value_as_written": 1.7,
+      "unit_as_written": "cm",
+      "uncertainty_mm": 0.5,
+      "visual_cue": "Inner slot spans 1.0 cm to 2.7 cm mark on metric ruler",
+      "is_obscured": false
+    },
+    {
+      "key": "slot_width_mm",
+      "value_as_written": 78.0,
+      "unit_as_written": "mm",
+      "uncertainty_mm": 0.5,
+      "visual_cue": "Inner side walls span 0 mm to 78 mm on metric ruler",
+      "is_obscured": false
+    }
+  ],
+  "obscured_features": ["device_thickness_mm", "insertion_depth_mm"],
+  "notes": "Top-down photo hides vertical insertion depth and does not include the phone."
+}
