@@ -252,6 +252,7 @@ class BuildManifest(BaseModel):
     selected_coupon_variant: str | None = None
     intended_print_orientation: str = "flat_front"
     print_condition_mismatches: list[str] = Field(default_factory=list)
+    geometry_mismatches: list[str] = Field(default_factory=list)
     all_gates_passed: bool
     fit_readiness: FitReadiness
     next_step: str
@@ -335,6 +336,34 @@ def derive_trial_verdict(
     return "FAIL"
 
 
+def check_trial_consistency(
+    *,
+    seats_fully: bool,
+    play_removed: bool,
+    removable_by_hand: bool,
+    verdict: TrialVerdict,
+    verdict_override_reason: str = "",
+) -> list[str]:
+    """Return consistency error messages for a trial's observations vs. verdict."""
+    issues: list[str] = []
+    derived = derive_trial_verdict(
+        seats_fully=seats_fully,
+        play_removed=play_removed,
+        removable_by_hand=removable_by_hand,
+    )
+    if verdict != derived:
+        if not verdict_override_reason.strip():
+            issues.append(
+                f"Contradictory trial verdict '{verdict}' for observations "
+                f"(seats_fully={seats_fully}, play_removed={play_removed}, "
+                f"removable_by_hand={removable_by_hand}); expected '{derived}'. "
+                "Omit --verdict to derive automatically or supply a non-empty override reason."
+            )
+        if verdict == "PASS" and not seats_fully:
+            issues.append("Cannot override verdict to PASS when seats_fully is False.")
+    return issues
+
+
 class PrintTrialRecord(BaseModel):
     """Physical print trial logged separately for coupon vs. full part."""
 
@@ -353,24 +382,22 @@ class PrintTrialRecord(BaseModel):
     verdict: TrialVerdict
     verdict_override_reason: str = ""
     notes: str = ""
+    legacy_unvalidated: bool = False
+    consistency_issues: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _validate_verdict_consistency(self) -> PrintTrialRecord:
-        derived = derive_trial_verdict(
+        issues = check_trial_consistency(
             seats_fully=self.seats_fully,
             play_removed=self.play_removed,
             removable_by_hand=self.removable_by_hand,
+            verdict=self.verdict,
+            verdict_override_reason=self.verdict_override_reason,
         )
-        if self.verdict != derived:
-            if not self.verdict_override_reason.strip():
-                raise ValueError(
-                    f"Contradictory trial verdict '{self.verdict}' for observations "
-                    f"(seats_fully={self.seats_fully}, play_removed={self.play_removed}, "
-                    f"removable_by_hand={self.removable_by_hand}); expected '{derived}'. "
-                    "Omit --verdict to derive automatically or supply a non-empty override reason."
-                )
-            if self.verdict == "PASS" and not self.seats_fully:
-                raise ValueError(
-                    "Cannot override verdict to PASS when seats_fully is False."
-                )
+        if self.legacy_unvalidated:
+            self.consistency_issues = issues
+            return self
+        if issues:
+            raise ValueError(" ".join(issues))
+        self.consistency_issues = []
         return self

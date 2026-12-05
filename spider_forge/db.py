@@ -22,6 +22,7 @@ from spider_forge.schemas import (
     BuildManifest,
     PrinterProfile,
     PrintTrialRecord,
+    check_trial_consistency,
     upgrade_manifest_dict,
 )
 
@@ -330,6 +331,11 @@ def _validate_trial_against_manifest(
 
 
 def record_print_trial(conn: sqlite3.Connection, trial: PrintTrialRecord) -> str:
+    if trial.legacy_unvalidated or trial.consistency_issues:
+        raise ValueError(
+            "Cannot record an unvalidated or inconsistent trial: "
+            + "; ".join(trial.consistency_issues or ["legacy_unvalidated=True"])
+        )
     manifest = get_part_build(conn, trial.part_build_id)
     if manifest is None:
         raise ValueError(f"Part build '{trial.part_build_id}' not found in database.")
@@ -364,6 +370,18 @@ def record_print_trial(conn: sqlite3.Connection, trial: PrintTrialRecord) -> str
 
 
 def _row_to_trial(r: sqlite3.Row) -> PrintTrialRecord:
+    seats_fully = bool(r["seats_fully"])
+    play_removed = bool(r["play_removed"])
+    removable_by_hand = bool(r["removable_by_hand"])
+    verdict = r["verdict"]
+    override_reason = r["verdict_override_reason"]
+    issues = check_trial_consistency(
+        seats_fully=seats_fully,
+        play_removed=play_removed,
+        removable_by_hand=removable_by_hand,
+        verdict=verdict,
+        verdict_override_reason=override_reason,
+    )
     return PrintTrialRecord(
         id=r["id"],
         part_build_id=r["part_build_id"],
@@ -374,12 +392,14 @@ def _row_to_trial(r: sqlite3.Row) -> PrintTrialRecord:
         print_orientation=r["print_orientation"],
         slicer_profile=r["slicer_profile"],
         slicer_estimate_seconds=r["slicer_estimate_seconds"],
-        seats_fully=bool(r["seats_fully"]),
-        play_removed=bool(r["play_removed"]),
-        removable_by_hand=bool(r["removable_by_hand"]),
-        verdict=r["verdict"],
-        verdict_override_reason=r["verdict_override_reason"],
+        seats_fully=seats_fully,
+        play_removed=play_removed,
+        removable_by_hand=removable_by_hand,
+        verdict=verdict,
+        verdict_override_reason=override_reason,
         notes=r["notes"],
+        legacy_unvalidated=bool(issues),
+        consistency_issues=issues,
     )
 
 

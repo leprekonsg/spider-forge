@@ -410,27 +410,30 @@ def _compute_readiness(
     source_coupon_trial_id: str | None,
     selected_coupon_variant: str | None,
     print_condition_mismatches: list[str] | None = None,
+    geometry_mismatches: list[str] | None = None,
 ) -> tuple[FitReadiness, str]:
-    mismatches = print_condition_mismatches or []
+    cond_mismatches = print_condition_mismatches or []
+    geom_mismatches = geometry_mismatches or []
     if not all_gates_passed:
         return (
             "BLOCKED",
             "One or more deterministic CAD/mesh gates failed; inspect gate_report.failure_reasons before printing.",
         )
     if source_coupon_trial_id is not None:
-        if mismatches:
+        all_mismatches = [*cond_mismatches, *geom_mismatches]
+        if all_mismatches:
             return (
                 "COUPON_REQUIRED",
                 f"CAD/mesh gates passed, but source coupon trial '{source_coupon_trial_id}' "
-                f"was tested under different print conditions ({'; '.join(mismatches)}). "
-                "Print and record a passing coupon under the intended full-part settings "
+                f"does not match the promoted full_shim ({'; '.join(all_mismatches)}). "
+                "Print and record a passing current coupon under matching settings and geometry "
                 "before awarding READY_FROM_COUPON.",
             )
         return (
             "READY_FROM_COUPON",
             f"CAD/mesh gates passed using verified coupon trial '{source_coupon_trial_id}' "
             f"({selected_coupon_variant}, {plan.nominal_shim_thickness_mm:.2f} mm) "
-            "under matching print conditions. "
+            "under matching print conditions and tested coupon geometry. "
             "Slice and print full_shim, then log the full_part trial in SQLite.",
         )
     if plan.binding_risk or plan.lateral_binding_risk or plan.depth_bottoming_risk:
@@ -449,6 +452,58 @@ def _compute_readiness(
         f"depth margin M_min={plan.depth_margin_min_mm:.2f} mm). "
         "Print a coupon to confirm feel or proceed directly to full_shim.",
     )
+
+
+def compare_coupon_geometry(
+    *,
+    source_manifest: BuildManifest,
+    source_coupon: ArtifactRecord,
+    full_spec: ShimGeometrySpec,
+    bbox_tolerance_mm: float = 0.15,
+) -> list[str]:
+    """Compare tested geometry features on the source coupon artifact against the promoted full shim."""
+    mismatches: list[str] = []
+
+    # 1. Insertion length reproduced on the source coupon vs. promoted full shim
+    coupon_height = float(source_coupon.gate_report.mesh_check.bbox_mm[1])
+    if abs(coupon_height - full_spec.height_mm) > bbox_tolerance_mm:
+        mismatches.append(
+            f"insertion_length: coupon={coupon_height:.2f} mm vs full_part={full_spec.height_mm:.2f} mm"
+        )
+
+    # 2. Front-top lead-in chamfer: must have been genuinely verified on the source coupon
+    coupon_chamfer_verified = any(
+        fc.name == "lead_in_chamfer" and fc.passed
+        for fc in source_coupon.gate_report.feature_checks
+    )
+    source_chamfer_mm = (
+        float(source_manifest.clearance_plan.lead_in_chamfer_mm)
+        if coupon_chamfer_verified
+        else 0.0
+    )
+    if abs(source_chamfer_mm - full_spec.lead_in_chamfer_mm) > 0.05:
+        coupon_desc = (
+            f"{source_chamfer_mm:.2f} mm (verified)"
+            if coupon_chamfer_verified
+            else "0.00 mm (square/unverified)"
+        )
+        mismatches.append(
+            f"lead_in_chamfer: coupon={coupon_desc} vs full_part={full_spec.lead_in_chamfer_mm:.2f} mm"
+        )
+
+    # 3. Retainer lip profile parity
+    src_lip_h = float(source_manifest.clearance_plan.retainer_lip_height_mm)
+    src_lip_d = float(source_manifest.clearance_plan.retainer_lip_depth_mm)
+    if (
+        abs(src_lip_h - full_spec.retainer_lip_height_mm) > 0.05
+        or abs(src_lip_d - full_spec.retainer_lip_depth_mm) > 0.05
+    ):
+        mismatches.append(
+            f"retainer_lip: coupon=({src_lip_h:.2f}x{src_lip_d:.2f} mm) "
+            f"vs full_part=({full_spec.retainer_lip_height_mm:.2f}x{full_spec.retainer_lip_depth_mm:.2f} mm)"
+        )
+
+    return mismatches
 
 
 def compare_print_conditions(
@@ -605,6 +660,11 @@ def build_full_shim_from_trial(
             f"Trial '{trial_id}' has artifact_role='{trial.artifact_role}'; "
             "only a 'coupon' trial can be promoted to a full shim."
         )
+    if trial.legacy_unvalidated or trial.consistency_issues:
+        raise ValueError(
+            f"Trial '{trial_id}' has contradictory legacy observations "
+            f"({'; '.join(trial.consistency_issues)}) and is ineligible for promotion."
+        )
     if trial.verdict != "PASS":
         raise ValueError(
             f"Trial '{trial_id}' has verdict='{trial.verdict}'; "
@@ -665,6 +725,16 @@ def build_full_shim_from_trial(
     full_spec = build_shim_spec_for_full_part(
         plan, thickness_override_mm=winning_thickness
     )
+    bbox_tol = float(
+        policy["templates"]["cradle_shim"]["clearance_policy"]["bbox_tolerance_mm"]
+    )
+    geom_mismatches = compare_coupon_geometry(
+        source_manifest=source_manifest,
+        source_coupon=matching_coupon,
+        full_spec=full_spec,
+        bbox_tolerance_mm=bbox_tol,
+    )
+
     out_path = Path(out_dir)
     artifacts = _compile_specs(
         [full_spec], out_path, profile, policy, force_stdlib_cad=force_stdlib_cad
@@ -676,6 +746,7 @@ def build_full_shim_from_trial(
         source_coupon_trial_id=trial.id,
         selected_coupon_variant=trial.variant_label,
         print_condition_mismatches=mismatches,
+        geometry_mismatches=geom_mismatches,
     )
 
     build_id = f"bld_{uuid.uuid4().hex[:12]}"
@@ -699,6 +770,7 @@ def build_full_shim_from_trial(
         selected_coupon_variant=trial.variant_label,
         intended_print_orientation=orientation,
         print_condition_mismatches=mismatches,
+        geometry_mismatches=geom_mismatches,
         all_gates_passed=all_passed,
         fit_readiness=fit_readiness,
         next_step=next_step,

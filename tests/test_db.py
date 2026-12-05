@@ -462,6 +462,29 @@ def test_upgrade_from_3684f61_schema_and_pre_upgrade_manifest(tmp_path: Path):
                 "Recorded before upgrade",
             ),
         )
+        # Contradictory legacy row accepted by 3684f61 (PASS with seats_fully=False)
+        raw.execute(
+            "INSERT INTO print_trials (id, part_build_id, artifact_role, variant_label, "
+            "printer_profile_id, material, print_orientation, slicer_profile, "
+            "slicer_estimate_seconds, seats_fully, play_removed, removable_by_hand, verdict, notes) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                "trl_legacy_contradictory",
+                "bld_legacy_001",
+                "coupon",
+                "looser_0p4mm",
+                PROFILE.id,
+                PROFILE.material,
+                "flat_front",
+                PROFILE.slicer_profile,
+                380,
+                0,
+                0,
+                0,
+                "PASS",
+                "Contradictory pre-upgrade row",
+            ),
+        )
     raw.close()
 
     # Open through Spider Forge connect() -> migrates schema and reads pre-upgrade manifest
@@ -477,9 +500,28 @@ def test_upgrade_from_3684f61_schema_and_pre_upgrade_manifest(tmp_path: Path):
         assert loaded.clearance_plan.lateral_clearance_min_mm == -0.1
         assert loaded.clearance_plan.lateral_binding_risk is True
 
-        # Existing trial preserved
+        # Both legacy trials remain readable; the contradictory row exposes its inconsistency
         trials = list_print_trials(conn, part_build_id="bld_legacy_001")
-        assert len(trials) == 1 and trials[0].id == "trl_legacy_coupon"
+        assert len(trials) == 2
+        by_id = {t.id: t for t in trials}
+        assert by_id["trl_legacy_coupon"].legacy_unvalidated is False
+        assert by_id["trl_legacy_coupon"].consistency_issues == []
+
+        bad_legacy = by_id["trl_legacy_contradictory"]
+        assert bad_legacy.verdict == "PASS"
+        assert bad_legacy.seats_fully is False
+        assert bad_legacy.legacy_unvalidated is True
+        assert bad_legacy.consistency_issues
+
+        # Contradictory legacy trial is ineligible for promotion
+        with pytest.raises(ValueError, match="ineligible for promotion"):
+            build_full_shim_from_trial(
+                conn,
+                trial_id="trl_legacy_contradictory",
+                out_dir=tmp_path / "should_not_promote",
+                policy=POLICY,
+                force_stdlib_cad=True,
+            )
 
         # New build saves cleanly into the migrated table
         new_inp = CradleShimInput(
@@ -493,7 +535,7 @@ def test_upgrade_from_3684f61_schema_and_pre_upgrade_manifest(tmp_path: Path):
         )
         save_part_build(conn, new_manifest)
 
-        # Promoting the pre-upgrade coupon trial works cleanly and links back to it
+        # Promoting the legacy 28.0 mm square-edged coupon retains history but withholds READY_FROM_COUPON
         promoted = build_full_shim_from_trial(
             conn,
             trial_id="trl_legacy_coupon",
@@ -503,7 +545,10 @@ def test_upgrade_from_3684f61_schema_and_pre_upgrade_manifest(tmp_path: Path):
         )
         assert promoted.source_coupon_trial_id == "trl_legacy_coupon"
         assert promoted.artifacts[0].shim_thickness_mm == 4.8
-        assert promoted.fit_readiness == "READY_FROM_COUPON"
+        assert promoted.fit_readiness == "COUPON_REQUIRED"
+        joined_geom = " ".join(promoted.geometry_mismatches)
+        assert "insertion_length" in joined_geom and "28.00 mm" in joined_geom and "27.10 mm" in joined_geom
+        assert "lead_in_chamfer" in joined_geom and "square/unverified" in joined_geom
     finally:
         conn.close()
 

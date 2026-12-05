@@ -48,6 +48,12 @@ def _print_manifest_summary(manifest: BuildManifest) -> None:
             + "; ".join(manifest.print_condition_mismatches),
             file=sys.stderr,
         )
+    if manifest.geometry_mismatches:
+        print(
+            "[spider-forge] WARNING geometry_mismatches: "
+            + "; ".join(manifest.geometry_mismatches),
+            file=sys.stderr,
+        )
     print(f"[spider-forge] next: {manifest.next_step}", file=sys.stderr)
 
 
