@@ -10,7 +10,13 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
-from spider_forge.benchmark import load_cases, load_predictions, score_benchmark_suite
+from spider_forge.benchmark import (
+    load_cases,
+    load_predictions,
+    run_batch_intake,
+    save_predictions,
+    score_benchmark_suite,
+)
 from spider_forge.config import default_printer_profile, load_contract
 from spider_forge.db import (
     connect,
@@ -549,6 +555,47 @@ def _cmd_eval_intake(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_batch_intake(args: argparse.Namespace) -> int:
+    policy = load_contract()
+    try:
+        cases = load_cases(args.cases)
+        replay_preds = load_predictions(args.replay) if args.replay else None
+        preds = run_batch_intake(
+            cases,
+            photo_root=args.photo_root,
+            model=args.model,
+            thinking_level=args.thinking_level,
+            replay_predictions=replay_preds,
+        )
+        save_predictions(preds, args.out)
+        if args.score:
+            summary = score_benchmark_suite(cases, preds, policy)
+            print(summary.model_dump_json(indent=2))
+            if args.fail_on_unsupported and summary.total_unsupported_accepted > 0:
+                return 1
+        else:
+            print(
+                json.dumps(
+                    {"saved_predictions": str(args.out), "cases": len(preds)},
+                    indent=2,
+                )
+            )
+    except (KeyError, ValueError, RuntimeError, FileNotFoundError, OSError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def _cmd_serve(args: argparse.Namespace) -> int:
+    import uvicorn
+
+    from spider_forge.web import create_app
+
+    web_app = create_app(data_dir=args.data_dir)
+    uvicorn.run(web_app, host=args.host, port=args.port)
+    return 0
+
+
 def _add_shim_measurement_flags(parser: argparse.ArgumentParser, required: bool) -> None:
     parser.add_argument("--opening-mm", type=float, required=required)
     parser.add_argument("--opening-u-mm", type=float, default=0.5)
@@ -703,6 +750,26 @@ def build_parser() -> argparse.ArgumentParser:
         help="Exit non-zero if any hidden/obscured mating dimension was accepted.",
     )
     p_eval.set_defaults(func=_cmd_eval_intake)
+
+    p_batch = sub.add_parser(
+        "batch-intake",
+        help="Capture Phase-0 paired-photo extracts (live Gemini or replay) to JSON and optionally score",
+    )
+    p_batch.add_argument("--cases", required=True)
+    p_batch.add_argument("--photo-root", default="benchmarks")
+    p_batch.add_argument("--out", required=True)
+    p_batch.add_argument("--replay", default=None)
+    p_batch.add_argument("--model", default="gemini-4-hydrogen")
+    p_batch.add_argument("--thinking-level", default="low")
+    p_batch.add_argument("--score", action="store_true")
+    p_batch.add_argument("--fail-on-unsupported", action="store_true")
+    p_batch.set_defaults(func=_cmd_batch_intake)
+
+    p_serve = sub.add_parser("serve", help="Run the minimal local Spider Forge FastAPI workbench")
+    p_serve.add_argument("--host", default="127.0.0.1")
+    p_serve.add_argument("--port", type=int, default=8080)
+    p_serve.add_argument("--data-dir", default="exports/workbench")
+    p_serve.set_defaults(func=_cmd_serve)
 
     return parser
 

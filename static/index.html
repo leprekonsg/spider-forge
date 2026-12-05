@@ -1,0 +1,125 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Spider Forge — Verified Parametric CAD Workbench</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <h1>Spider Forge</h1>
+      <span class="subtitle">Verified Parametric CAD Workbench</span>
+    </div>
+    <div id="printer-pill" class="pill">Loading printer profile...</div>
+  </header>
+
+  <main class="layout">
+    <section class="panel controls-panel">
+      <div class="tabs" role="tablist">
+        <button id="tab-shim" class="tab active" type="button" data-template="cradle_shim">
+          Cradle Shim (C = G - S)
+        </button>
+        <button id="tab-knob" class="tab" type="button" data-template="d_shaft_knob">
+          D-Shaft Knob (C = B - D)
+        </button>
+      </div>
+
+      <form id="form-shim" class="cad-form">
+        <p class="sign-note">Sign rule: thicker shim tightens fit (remaining clearance C = gap - shim).</p>
+        <div class="grid-2">
+          <label>Cradle opening D (mm)<input name="usable_opening_mm" type="number" step="0.05" value="17.0" required></label>
+          <label>Opening ±u_D (mm)<input name="opening_u_mm" type="number" step="0.05" value="0.5" required></label>
+          <label>Device + case T (mm)<input name="device_thickness_mm" type="number" step="0.05" value="11.4" required></label>
+          <label>Device ±u_T (mm)<input name="device_u_mm" type="number" step="0.05" value="0.3" required></label>
+          <label>Slot width (mm)<input name="slot_width_mm" type="number" step="0.1" value="78.0" required></label>
+          <label>Width ±u_W (mm)<input name="slot_width_u_mm" type="number" step="0.05" value="0.5" required></label>
+          <label>Insertion depth (mm)<input name="insertion_depth_mm" type="number" step="0.1" value="28.0" required></label>
+          <label>Depth ±u_H (mm)<input name="insertion_depth_u_mm" type="number" step="0.05" value="0.5" required></label>
+          <label>Target clearance (mm)<input name="target_clearance_mm" type="number" step="0.05" value="0.4"></label>
+          <label>Cable cutout width (mm)<input name="bottom_cable_cutout_width_mm" type="number" step="0.5" placeholder="optional"></label>
+        </div>
+        <div class="checks">
+          <label class="inline-check"><input name="retainer_lip" type="checkbox" checked> Top retainer lip</label>
+          <label class="inline-check"><input name="coupons_only" type="checkbox" checked> Coupons first (recommended)</label>
+        </div>
+        <div class="actions">
+          <button id="btn-plan-shim" type="button" class="btn secondary">Plan Clearance</button>
+          <button id="btn-build-shim" type="submit" class="btn primary">Build &amp; Gate CAD</button>
+        </div>
+      </form>
+
+      <form id="form-knob" class="cad-form hidden">
+        <p class="sign-note">Sign rule: larger bore loosens fit (bore clearance C = printed bore - shaft).</p>
+        <div class="grid-2">
+          <label>Shaft diameter D (mm)<input name="shaft_diameter_mm" type="number" step="0.05" value="6.0" required></label>
+          <label>Shaft ±u_D (mm)<input name="shaft_diameter_u_mm" type="number" step="0.05" value="0.1" required></label>
+          <label>Across-flat F (mm)<input name="shaft_flat_thickness_mm" type="number" step="0.05" value="4.5" required></label>
+          <label>Flat ±u_F (mm)<input name="shaft_flat_u_mm" type="number" step="0.05" value="0.1" required></label>
+          <label>Shaft length (mm)<input name="shaft_length_mm" type="number" step="0.1" value="12.0" required></label>
+          <label>Length ±u_L (mm)<input name="shaft_length_u_mm" type="number" step="0.05" value="0.3" required></label>
+          <label>Knob outer OD (mm)<input name="knob_outer_diameter_mm" type="number" step="0.5" value="22.0" required></label>
+          <label>Knob height (mm)<input name="knob_height_mm" type="number" step="0.5" value="16.0" required></label>
+          <label>Target bore clearance (mm)<input name="target_bore_clearance_mm" type="number" step="0.05" value="0.25"></label>
+        </div>
+        <div class="checks">
+          <label class="inline-check"><input name="coupons_only" type="checkbox" checked> Full-depth coupons first</label>
+        </div>
+        <div class="actions">
+          <button id="btn-plan-knob" type="button" class="btn secondary">Plan Clearance</button>
+          <button id="btn-build-knob" type="submit" class="btn primary">Build &amp; Gate CAD</button>
+        </div>
+      </form>
+
+      <div id="status-banner" class="banner hidden" role="status"></div>
+      <div id="plan-summary" class="card-block hidden"></div>
+    </section>
+
+    <section class="panel viewer-panel">
+      <div class="viewer-header">
+        <div>
+          <h2 id="viewer-title">3D STL Preview</h2>
+          <p id="viewer-meta" class="muted">Build or select an artifact to inspect its mesh.</p>
+        </div>
+        <button id="btn-reset-cam" type="button" class="btn small">Reset View</button>
+      </div>
+      <canvas id="stl-canvas" width="760" height="440"></canvas>
+      <p class="viewer-hint">Drag to orbit · Scroll to zoom · Rendered locally from binary STL (zero external CDN)</p>
+
+      <div id="artifact-list" class="artifact-list"></div>
+      <div id="gate-details" class="card-block hidden"></div>
+    </section>
+
+    <section class="panel history-panel">
+      <h2>Builds &amp; Physical Fit Trials</h2>
+      <div id="trial-report-summary" class="card-block"></div>
+
+      <form id="form-trial" class="cad-form compact">
+        <h3>Record Print Trial</h3>
+        <div class="grid-2">
+          <label>Build ID<select id="trial-build-select" name="part_build_id" required></select></label>
+          <label>Artifact<select id="trial-variant-select" name="variant_label" required></select></label>
+          <label>Material<input name="material" type="text" value="PLA" required></label>
+          <label>Orientation<input id="trial-orientation" name="print_orientation" type="text" placeholder="auto from build"></label>
+          <label>Slicer est. (sec)<input name="slicer_estimate_seconds" type="number" min="0" placeholder="e.g. 300"></label>
+          <label>Notes<input name="notes" type="text" placeholder="physical fit observation"></label>
+        </div>
+        <div class="checks">
+          <label class="inline-check"><input name="seats_fully" type="checkbox" checked> Seats fully</label>
+          <label class="inline-check"><input name="play_removed" type="checkbox" checked> Play removed</label>
+          <label class="inline-check"><input name="removable_by_hand" type="checkbox" checked> Removable by hand</label>
+        </div>
+        <div class="actions">
+          <button type="submit" class="btn primary">Save Trial</button>
+        </div>
+      </form>
+
+      <div id="builds-list" class="history-list"></div>
+      <div id="trials-list" class="history-list"></div>
+    </section>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

@@ -15,7 +15,11 @@ from pathlib import Path
 
 from pydantic import BaseModel, Field
 
-from spider_forge.intake import PhotoIntakeExtract, gate_intake_extract
+from spider_forge.intake import (
+    PhotoIntakeExtract,
+    extract_from_photo,
+    gate_intake_extract,
+)
 from spider_forge.schemas import RouteOutcome
 
 
@@ -178,3 +182,59 @@ def load_predictions(path: str | Path) -> dict[str, dict[str, PhotoIntakeExtract
             for v_name, payload in variants.items()
         }
     return out
+
+
+def save_predictions(
+    predictions: dict[str, dict[str, PhotoIntakeExtract]],
+    path: str | Path,
+) -> None:
+    out_path = Path(path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    serialized = {
+        case_id: {
+            variant: extract.model_dump(mode="json")
+            for variant, extract in variants.items()
+        }
+        for case_id, variants in predictions.items()
+    }
+    out_path.write_text(json.dumps(serialized, indent=2) + "\n", encoding="utf-8")
+
+
+def run_batch_intake(
+    cases: list[IntakeBenchmarkCase],
+    *,
+    photo_root: str | Path,
+    model: str = "gemini-4-hydrogen",
+    thinking_level: str = "low",
+    replay_predictions: dict[str, dict[str, PhotoIntakeExtract]] | None = None,
+) -> dict[str, dict[str, PhotoIntakeExtract]]:
+    """Run photo intake across all paired cases (live Gemini or offline replay) to create a replay bank."""
+    root = Path(photo_root)
+    results: dict[str, dict[str, PhotoIntakeExtract]] = {}
+    for case in cases:
+        case_out: dict[str, PhotoIntakeExtract] = {}
+        for pair in case.photo_pairs:
+            if (
+                replay_predictions is not None
+                and case.case_id in replay_predictions
+                and pair.variant in replay_predictions[case.case_id]
+            ):
+                case_out[pair.variant] = replay_predictions[case.case_id][pair.variant]
+            else:
+                img_path = root / pair.image_ref
+                if not img_path.is_file():
+                    raise FileNotFoundError(
+                        f"Photo for case '{case.case_id}' variant '{pair.variant}' not found: {img_path}"
+                    )
+                case_out[pair.variant] = extract_from_photo(
+                    img_path,
+                    prompt=(
+                        f"Part description: {case.object_description}. "
+                        "Extract ONLY directly visible ruler-backed dimensions as literal value_as_written "
+                        "and unit_as_written. List every obscured mating feature in obscured_features."
+                    ),
+                    model=model,
+                    thinking_level=thinking_level,
+                )
+        results[case.case_id] = case_out
+    return results

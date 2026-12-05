@@ -60,6 +60,15 @@ uv pip install -r requirements.txt --require-hashes
 # 5. Promote the winning coupon trial directly into the final full_shim
 .venv/bin/python -m spider_forge promote-coupon --db exports/forge.db \
   --trial-id <trial_id> --out-dir exports/demo_final_shim
+
+# 6. Launch the minimal local FastAPI + 3D STL Workbench (127.0.0.1:8080)
+.venv/bin/python -m spider_forge serve --data-dir exports/workbench
+
+# 7. Capture & score Phase-0 paired-photo intake benchmark (offline replay or live Gemini)
+.venv/bin/python -m spider_forge batch-intake \
+  --cases benchmarks/sample_intake_case.json \
+  --replay benchmarks/sample_predictions_replay.json \
+  --out exports/phase0_preds.json --score --fail-on-unsupported
 ```
 
 ## Repository Layout
