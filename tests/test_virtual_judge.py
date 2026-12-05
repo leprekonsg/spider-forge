@@ -128,6 +128,13 @@ def test_virtual_judge_never_overrides_failed_deterministic_cad_gate(tmp_path: P
     assert res.critique.verdict == "FAIL"
     assert any("Downgraded from PASS" in f for f in res.critique.flags)
 
+    # A model WARN must also be downgraded to FAIL when deterministic checks failed
+    warn_vlm = optimistic_vlm.model_copy(update={"verdict": "WARN"})
+    res_warn = judge_artifact(manifest, failed_art, replay_verdict=warn_vlm)
+    assert res_warn.critique.advisory_only is True
+    assert res_warn.critique.verdict == "FAIL"
+    assert any("Downgraded from WARN" in f for f in res_warn.critique.flags)
+
 
 def test_cli_judge_build_and_web_api_preserve_fit_readiness_and_serve_plate(tmp_path: Path, capsys):
     # 1. CLI build-shim -> judge-build --offline

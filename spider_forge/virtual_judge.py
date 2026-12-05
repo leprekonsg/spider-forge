@@ -996,10 +996,14 @@ def judge_artifact(
         )
         limitations = list(DEFAULT_PHYSICAL_LIMITATIONS)
 
-    # Hard invariant: advisory virtual judge can NEVER return PASS if deterministic checks failed
-    if not deterministic_ok and verdict == "PASS":
+    # Hard invariant: advisory virtual judge MUST return FAIL whenever deterministic checks failed
+    if not deterministic_ok and verdict != "FAIL":
+        orig_verdict = verdict
         verdict = "FAIL"
-        flags.insert(0, "Downgraded from PASS because deterministic CAD gate or virtual assembly check failed.")
+        flags.insert(
+            0,
+            f"Downgraded from {orig_verdict} because deterministic CAD gate or virtual assembly check failed.",
+        )
 
     critique = VisualCritiqueNote(
         advisory_only=True,
