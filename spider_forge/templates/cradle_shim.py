@@ -519,6 +519,7 @@ def compare_print_conditions(
     trial_slicer_profile: str,
     intended_profile: PrinterProfile,
     intended_orientation: str,
+    source_profile: PrinterProfile | None = None,
 ) -> list[str]:
     """Compare recorded coupon trial print conditions against intended full-part settings."""
     mismatches: list[str] = []
@@ -538,6 +539,21 @@ def compare_print_conditions(
         mismatches.append(
             f"slicer_profile: trial='{trial_slicer_profile}' vs full_part='{intended_profile.slicer_profile}'"
         )
+    if source_profile is not None:
+        numeric_fields = (
+            ("nozzle_diameter_mm", " mm"),
+            ("min_wall_perimeters", ""),
+            ("min_wall_mm", " mm"),
+            ("u_print_mm", " mm"),
+            ("layer_height_mm", " mm"),
+        )
+        for field_name, unit in numeric_fields:
+            src_val = float(getattr(source_profile, field_name))
+            dst_val = float(getattr(intended_profile, field_name))
+            if abs(src_val - dst_val) > 1e-6:
+                mismatches.append(
+                    f"{field_name}: coupon={src_val:g}{unit} vs full_part={dst_val:g}{unit}"
+                )
     return mismatches
 
 
@@ -713,6 +729,7 @@ def build_full_shim_from_trial(
         trial_slicer_profile=trial.slicer_profile,
         intended_profile=profile,
         intended_orientation=orientation,
+        source_profile=source_manifest.printer_profile,
     )
 
     plan = plan_cradle_shim(

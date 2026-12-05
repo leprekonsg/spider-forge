@@ -264,13 +264,11 @@ def _cmd_promote_coupon(args: argparse.Namespace) -> int:
         ):
             if args.printer_profile_id is not None:
                 registered = get_printer_profile(conn, args.printer_profile_id)
-                base = (
-                    registered
-                    if registered is not None
-                    else source_manifest.printer_profile.model_copy(
-                        update={"id": args.printer_profile_id}
+                if registered is None:
+                    raise ValueError(
+                        f"Printer profile '{args.printer_profile_id}' not found in database."
                     )
-                )
+                base = registered
             else:
                 base = source_manifest.printer_profile
             updates = {}

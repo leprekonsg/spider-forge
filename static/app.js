@@ -18,6 +18,7 @@ const state = {
   report: null,
   evidenceBindings: { template: null, byField: {} },
   pendingMissingKeys: [],
+  chargingRequired: false,
   lastIntake: null,
   activePlan: null,
   activeBuild: null,
@@ -1260,6 +1261,7 @@ function setInputMode(mode) {
 function clearEvidenceBindings() {
   state.evidenceBindings = { template: null, byField: {} };
   state.pendingMissingKeys = [];
+  state.chargingRequired = false;
   clearMissingInputHighlights();
   renderEvidenceBanner();
 }
@@ -1341,9 +1343,13 @@ const REQUIRED_FIELDS_BY_TEMPLATE = {
 
 function validateTemplateInputsBeforeAction(tpl) {
   const form = document.getElementById(tpl === "cradle_shim" ? "form-shim" : "form-knob");
+  const required = [...(REQUIRED_FIELDS_BY_TEMPLATE[tpl] || [])];
+  if (tpl === "cradle_shim" && state.chargingRequired) {
+    required.push(["bottom_cable_cutout_width_mm", "bottom_cable_cutout_width_mm"]);
+  }
   const missing = [];
   let firstMissingEl = null;
-  for (const [key, fieldName] of REQUIRED_FIELDS_BY_TEMPLATE[tpl] || []) {
+  for (const [key, fieldName] of required) {
     const fieldEl = form.elements[fieldName];
     if (!fieldEl) continue;
     const raw = fieldEl.value.trim();
@@ -1489,6 +1495,9 @@ function applyIntakeToInputs(result) {
 
   state.evidenceBindings = { template: tpl, byField };
   state.pendingMissingKeys = [...missingKeys];
+  state.chargingRequired =
+    tpl === "cradle_shim" &&
+    Boolean(result.charging_required || missingKeys.includes("bottom_cable_cutout_width_mm"));
   renderEvidenceBanner();
 
   state.stlLoadSeq += 1;
@@ -1693,7 +1702,7 @@ function shimPayload(includeCouponsOnly) {
   ];
   if (includeCouponsOnly) fields.push("coupons_only");
   const p = readFormNumbers(form, fields);
-  p.charging_required = Boolean(p.bottom_cable_cutout_width_mm);
+  p.charging_required = Boolean(state.chargingRequired || p.bottom_cable_cutout_width_mm);
   if (state.activePrinterProfileId) {
     p.printer_profile_id = state.activePrinterProfileId;
   }

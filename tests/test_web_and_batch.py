@@ -377,3 +377,43 @@ def test_promote_resolves_target_profile_without_overwriting_saved_calibration(t
     assert profiles["fdm_06_petg"]["u_print_mm"] == 0.35
     assert profiles["fdm_06_petg"]["material"] == "PETG"
     assert profiles["fdm_04_pla_std"]["material"] == "PLA"
+
+    # 6. Recalibrating profile A under the SAME ID (0.4 mm -> 0.6 mm nozzle) must withhold READY_FROM_COUPON
+    r_recal = client.post(
+        "/api/printer-profiles",
+        json={
+            "id": "fdm_04_pla_std",
+            "name": "Standard 0.4 mm FDM (PLA)",
+            "nozzle_diameter_mm": 0.6,
+            "min_wall_perimeters": 3,
+            "min_wall_mm": 1.2,
+            "u_print_mm": 0.2,
+            "material": "PLA",
+            "slicer_profile": "0.20mm_standard",
+            "layer_height_mm": 0.2,
+        },
+    )
+    assert r_recal.status_code == 200
+    r_same_id = client.post(
+        "/api/promote",
+        json={"trial_id": trial_a["id"], "printer_profile_id": "fdm_04_pla_std"},
+    )
+    assert r_same_id.status_code == 200
+    same_id_manifest = r_same_id.json()
+    assert same_id_manifest["printer_profile"]["nozzle_diameter_mm"] == 0.6
+    assert same_id_manifest["fit_readiness"] == "COUPON_REQUIRED"
+    assert any("nozzle_diameter_mm" in m for m in same_id_manifest["print_condition_mismatches"])
+
+    # 7. CLI promote-coupon rejects an unknown --printer-profile-id and never saves the typo
+    rc_typo = cli_main(
+        [
+            "promote-coupon",
+            "--db", str(tmp_path / "wb" / "forge.db"),
+            "--trial-id", trial_a["id"],
+            "--printer-profile-id", "typo_profile_id",
+            "--out-dir", str(tmp_path / "cli_typo_out"),
+        ]
+    )
+    assert rc_typo == 1
+    after_ids = {p["id"] for p in client.get("/api/printer-profiles").json()["printer_profiles"]}
+    assert "typo_profile_id" not in after_ids

@@ -374,7 +374,10 @@ NODE_CDP_RUNNER = textwrap.dedent(
 
           // Click fast artifact B (coupon_looser_0p2mm) before A resolves
           tabByLabel("coupon_looser_0p2mm").click();
-          await new Promise((r) => setTimeout(r, 40));
+          const waitFast = Date.now() + 3000;
+          while (Date.now() < waitFast && (!state.mesh || state.mesh.bbox[0] !== 44)) {
+            await new Promise((r) => setTimeout(r, 20));
+          }
           const afterFast = {
             title: document.getElementById("viewer-title").textContent,
             bbox: state.mesh ? state.mesh.bbox : null,
@@ -383,7 +386,7 @@ NODE_CDP_RUNNER = textwrap.dedent(
 
           // Now resolve slow artifact A late: mesh MUST stay B, NOT overwritten by A
           if (releaseSlow) releaseSlow();
-          await new Promise((r) => setTimeout(r, 60));
+          await new Promise((r) => setTimeout(r, 80));
           const afterSlowResolves = {
             title: document.getElementById("viewer-title").textContent,
             bbox: state.mesh ? state.mesh.bbox : null,
@@ -391,7 +394,10 @@ NODE_CDP_RUNNER = textwrap.dedent(
 
           // Click failing artifact C (coupon_looser_0p4mm): stale mesh B must be cleared + failure shown
           tabByLabel("coupon_looser_0p4mm").click();
-          await new Promise((r) => setTimeout(r, 40));
+          const waitFail = Date.now() + 3000;
+          while (Date.now() < waitFail && !document.querySelector("#viewport-empty .empty-title").textContent.includes("Failed to load")) {
+            await new Promise((r) => setTimeout(r, 20));
+          }
           const afterFailure = {
             title: document.getElementById("viewer-title").textContent,
             meshIsNull: state.mesh === null,
@@ -465,7 +471,10 @@ NODE_CDP_RUNNER = textwrap.dedent(
           };
 
           document.getElementById("step-2").click();
-          await new Promise((r) => setTimeout(r, 30));
+          const waitStep2 = Date.now() + 3000;
+          while (Date.now() < waitStep2 && state.activeArtifactLabel !== "coupon_nominal") {
+            await new Promise((r) => setTimeout(r, 20));
+          }
 
           const partialFailed = {
             s2Classes: Array.from(document.getElementById("step-2").classList),
@@ -581,7 +590,44 @@ NODE_CDP_RUNNER = textwrap.dedent(
           document.getElementById("form-shim").dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
           await new Promise((r) => setTimeout(r, 40));
           const blockedBanner = document.getElementById("status-banner").textContent;
+
+          // Charging-required cradle missing ONLY bottom_cable_cutout_width_mm must also block build
+          applyIntakeToInputs({
+            charging_required: true,
+            accepted_from_photo: {
+              usable_opening_mm: 17.0,
+              device_thickness_mm: 11.4,
+              slot_width_mm: 78.0,
+              insertion_depth_mm: 28.0,
+            },
+            evidence_by_key: { usable_opening_mm: "e_open", slot_width_mm: "e_slot" },
+            route_decision: {
+              outcome: "MISSING_EVIDENCE",
+              template_name: "cradle_shim",
+              missing_keys: ["bottom_cable_cutout_width_mm"],
+              questions: [{ key: "bottom_cable_cutout_width_mm", text: "Measure cable cutout width (mm)." }],
+            },
+          });
+          let chargingBlockedCalls = 0;
+          window.fetch = async (url, opts = {}) => {
+            if (url === "/api/build/shim") chargingBlockedCalls += 1;
+            return origFetch(url, opts);
+          };
+          const chargingPayloadBeforeFix = shimPayload(true);
+          document.getElementById("form-shim").dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+          await new Promise((r) => setTimeout(r, 30));
+          const chargingCheck = {
+            cutoutVal: document.getElementById("shim-cutout").value,
+            cutoutMissing: document.getElementById("shim-cutout").classList.contains("input-missing"),
+            payloadChargingRequired: chargingPayloadBeforeFix.charging_required,
+            chargingBlockedCalls,
+            banner: document.getElementById("status-banner").textContent,
+          };
           window.fetch = origFetch;
+
+          // Re-apply sample replay to test editing an accepted field & template switch evidence scoping
+          document.getElementById("btn-apply-intake").click();
+          await new Promise((r) => setTimeout(r, 30));
 
           // Editing an accepted photo field invalidates ONLY that field's evidence ID
           const openingEl = document.getElementById("shim-opening");
@@ -679,6 +725,7 @@ NODE_CDP_RUNNER = textwrap.dedent(
             afterApply,
             blockedBuildCalls,
             blockedBanner,
+            chargingCheck,
             evidenceAfterEdit,
             knobEvidenceIds: knobPayloadAfterSwitch.evidence_ids || [],
             evidenceBannerHiddenOnKnob,
@@ -713,6 +760,14 @@ NODE_CDP_RUNNER = textwrap.dedent(
           p3.blockedBuildCalls === 0 && p3.blockedBanner.includes("device_thickness_mm"),
           `Build with missing fields was not blocked: calls=${p3.blockedBuildCalls}, banner=${p3.blockedBanner}`
         );
+        assert(
+          p3.chargingCheck.cutoutVal === "" &&
+            p3.chargingCheck.cutoutMissing &&
+            p3.chargingCheck.payloadChargingRequired === true &&
+            p3.chargingCheck.chargingBlockedCalls === 0 &&
+            p3.chargingCheck.banner.includes("bottom_cable_cutout_width_mm"),
+          `Charging-required build without cable cutout was not blocked: ${JSON.stringify(p3.chargingCheck)}`
+        );
         assert(p3.evidenceAfterEdit === 1, `Editing accepted photo value must drop its evidence ID, got ${p3.evidenceAfterEdit}`);
         assert(
           p3.knobEvidenceIds.length === 0 && p3.evidenceBannerHiddenOnKnob,
@@ -740,8 +795,16 @@ NODE_CDP_RUNNER = textwrap.dedent(
         console.log(JSON.stringify({ ok: true }));
       } finally {
         if (cdp) cdp.close();
+        const exited = new Promise((resolve) => {
+          if (chrome.exitCode !== null || chrome.killed) return resolve();
+          chrome.once("exit", resolve);
+          setTimeout(resolve, 1500);
+        });
         chrome.kill("SIGKILL");
-        fs.rmSync(userDataDir, { recursive: true, force: true });
+        await exited;
+        try {
+          fs.rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+        } catch (_) {}
       }
     }
 

@@ -405,6 +405,7 @@ def build_full_knob_from_trial(
         trial_slicer_profile=trial.slicer_profile,
         intended_profile=profile,
         intended_orientation=orientation,
+        source_profile=source_manifest.printer_profile,
     )
 
     plan = plan_d_shaft_knob(
