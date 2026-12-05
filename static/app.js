@@ -998,6 +998,7 @@ async function runVirtualJudgeForActiveArtifact() {
     state.builds = state.builds.map((b) => (b.build_id === updatedBuild.build_id ? updatedBuild : b));
     if (state.activeBuild && state.activeBuild.build_id === updatedBuild.build_id) {
       state.activeBuild = updatedBuild;
+      renderReadinessFromBuild(updatedBuild);
       const art =
         updatedBuild.artifacts.find((a) => a.label === state.activeArtifactLabel) ||
         updatedBuild.artifacts[0];
