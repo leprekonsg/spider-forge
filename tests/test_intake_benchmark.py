@@ -315,3 +315,76 @@ def test_paired_trial_report_flags_coupon_pass_full_part_fail_discrepancy(tmp_pa
     cli_report = json.loads(capsys.readouterr().out)
     assert cli_report["coupon_to_full_part_discrepancies"] == 1
     assert cli_report["mismatched_condition_failures"] == 1
+
+
+def test_intake_photo_cli_incomplete_photo_to_answered_coupon_build(
+    tmp_path: Path, monkeypatch, capsys
+):
+    """End-to-end Weekend-2 demo: incomplete photo -> asks missing dims -> user answers -> builds coupons."""
+    monkeypatch.setenv("OFFLINE_REPLAY", "1")
+    replay_path = tmp_path / "incomplete_cradle.json"
+    replay_path.write_text(
+        json.dumps(
+            {
+                "part_type": "cradle_shim",
+                "description": "Top-down cradle photo next to metric ruler",
+                "charging_required": False,
+                "dimensions": [
+                    {
+                        "key": "usable_opening_mm",
+                        "value_as_written": 1.7,
+                        "unit_as_written": "cm",
+                        "uncertainty_mm": 0.5,
+                        "visual_cue": "1.7 cm on metric ruler",
+                        "is_obscured": False,
+                    },
+                    {
+                        "key": "slot_width_mm",
+                        "value_as_written": 78.0,
+                        "unit_as_written": "mm",
+                        "uncertainty_mm": 0.5,
+                        "visual_cue": "78 mm across slot",
+                        "is_obscured": False,
+                    },
+                ],
+                "obscured_features": ["device_thickness_mm", "insertion_depth_mm"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    db_path = tmp_path / "forge.db"
+
+    # Step 1: Incomplete photo -> MISSING_EVIDENCE with exact questions, no build
+    rc_miss = cli_main(["intake-photo", "--replay", str(replay_path), "--db", str(db_path)])
+    assert rc_miss == 2
+    out_miss = json.loads(capsys.readouterr().out)
+    assert out_miss["accepted_from_photo"] == {"usable_opening_mm": 17.0, "slot_width_mm": 78.0}
+    assert out_miss["route_decision"]["outcome"] == "MISSING_EVIDENCE"
+    assert out_miss["route_decision"]["missing_keys"] == [
+        "device_thickness_mm",
+        "insertion_depth_mm",
+    ]
+    assert out_miss["build_manifest"] is None
+
+    # Step 2: Provide the two missing measurements -> TEMPLATE_MATCH + builds coupons linked to evidence
+    out_dir = tmp_path / "coupons_from_photo"
+    rc_ok = cli_main(
+        [
+            "intake-photo",
+            "--replay", str(replay_path),
+            "--answer", "device_thickness_mm=11.4",
+            "--answer", "insertion_depth_mm=28.0",
+            "--db", str(db_path),
+            "--build-out-dir", str(out_dir),
+        ]
+    )
+    assert rc_ok == 0
+    out_ok = json.loads(capsys.readouterr().out)
+    assert out_ok["route_decision"]["outcome"] == "TEMPLATE_MATCH"
+    assert len(out_ok["evidence_ids"]) == 4
+    manifest = out_ok["build_manifest"]
+    assert manifest is not None
+    assert manifest["all_gates_passed"] is True
+    assert manifest["evidence_ids"] == out_ok["evidence_ids"]
+    assert len(manifest["artifacts"]) == 3
+    assert (out_dir / "manifest.json").exists()

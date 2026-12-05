@@ -41,6 +41,29 @@
         "bbox_tolerance_mm": 0.15,
         "feature_tolerance_mm": 0.05
       }
+    },
+    "d_shaft_knob": {
+      "version": "1.0.0",
+      "description": "Rigid replacement rotary knob with a blind D-shaft bore and closed top cap.",
+      "required_measurements": [
+        "shaft_diameter_mm",
+        "shaft_flat_thickness_mm",
+        "shaft_length_mm",
+        "knob_outer_diameter_mm",
+        "knob_height_mm"
+      ],
+      "clearance_policy": {
+        "sign_convention": "bore_clearance_mm = printed_bore_mm - measured_shaft_mm (positive = loose/slip, negative = interference/press; larger bore loosens fit)",
+        "basis": "total",
+        "target_bore_clearance_mm": 0.25,
+        "min_safe_bore_clearance_mm": 0.0,
+        "max_acceptable_bore_play_mm": 0.8,
+        "bore_depth_clearance_mm": 0.4,
+        "coupon_bore_diameter_offsets_mm": [0.0, 0.2, 0.4],
+        "coupon_collar_extra_wall_mm": 1.5,
+        "bbox_tolerance_mm": 0.2,
+        "feature_tolerance_mm": 0.05
+      }
     }
   },
   "out_of_scope_categories": [
@@ -66,7 +89,12 @@
     "device_thickness_mm": "Measure the total device-plus-case thickness (mm) at its thickest mating section.",
     "slot_width_mm": "Measure the inner cradle slot width (mm) so the shim seats without binding on the side walls.",
     "insertion_depth_mm": "Measure the full vertical insertion depth (mm) from the cradle rim to the seating ledge.",
-    "bottom_cable_cutout_width_mm": "Charging is required: measure the bottom cable cutout width (mm) centered on the cradle ledge."
+    "bottom_cable_cutout_width_mm": "Charging is required: measure the bottom cable cutout width (mm) centered on the cradle ledge.",
+    "shaft_diameter_mm": "Measure the outer cylindrical diameter (mm) of the D-shaft with calipers.",
+    "shaft_flat_thickness_mm": "Measure across the D-shaft from the round back to the flat face (mm) with calipers.",
+    "shaft_length_mm": "Measure the exposed D-shaft length (mm) that the knob bore must slide over.",
+    "knob_outer_diameter_mm": "Specify the desired outer grip diameter (mm) for the replacement knob.",
+    "knob_height_mm": "Specify the desired total knob height (mm) from base rim to top face."
   },
   "tier2_synthesis": {
     "enabled": false,

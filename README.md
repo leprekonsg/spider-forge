@@ -11,16 +11,15 @@ Spider Forge applies the lessons from **Compatibility Passport** (*Zhun bo?*) an
 - **Feature-level CAD validation + mesh gate.** Watertightness and bounding-box checks alone cannot catch a functionally wrong bore or blocked cable cutout. Every template checks its functional CAD features first, then verifies the exported mesh (`trimesh`) against a single reconciled wall-thickness rule in the active `PrinterProfile`.
 - **Distinct routing outcomes.** Template misses do not blindly trigger LLM Python execution. Requests resolve to `TEMPLATE_MATCH`, `MISSING_EVIDENCE`, `OUT_OF_SCOPE`, or `UNSUPPORTED_GEOMETRY` (logged to SQLite to guide future templates). Tier-2 code synthesis stays deferred until logged demand justifies it and an OS-enforced execution sandbox exists.
 
-## Current Scope (Weekend 1 Foundation)
+## Current Scope (Weekend 1 + Weekend 2 Software Complete)
 
-- **Shared SQLite Passport (`spider_forge/db.py`)**: Compatible with Compatibility Passport's `objects`, `evidence`, `configurations`, `listings`, and `meta` tables, extended with `printer_profiles`, `part_builds`, `print_trials`, and `unsupported_requests`.
+- **Shared SQLite Passport (`spider_forge/db.py`)**: Compatible with Compatibility Passport's `objects`, `evidence`, `configurations`, `listings`, and `meta` tables (with versioned `PRAGMA user_version` migrations), extended with `printer_profiles`, `part_builds`, `print_trials`, and `unsupported_requests`.
 - **Golden Template #1 — Cradle Spacer / Adapter Shim (`spider_forge/templates/cradle_shim.py`)**:
-  - Builds both the full cradle shim and a claim-matched multi-variant fit-check coupon set from the same validated parameters.
-  - Exports `.stl`, editable `.step` (when `build123d` is installed), and a regenerable `manifest.json` containing parameters, template version, clearance bounds, and evidence IDs.
-- **Deterministic Pre-Print Gate (`spider_forge/cad_gate.py`)**:
-  - Runs template feature checks, reconciled printer-profile wall-thickness checks, and mesh manifold/winding/volume/bounding-box checks.
-- **Phase-0 Labeled Intake Benchmark Kit (`benchmarks/`)**:
-  - Dataset schema and paired-photo fixture example to measure unsupported-dimension acceptance rate before spending credits on model routing.
+  - Signed external spacer clearance (`C = G - S`, thicker shim tightens fit) plus lateral width and insertion-depth uncertainty bounds, 45° lead-in chamfer, full-depth coupons, and `.stl` + `.step` + `manifest.json` export.
+- **Template #2 — D-Shaft Replacement Knob (`spider_forge/templates/d_shaft_knob.py`)**:
+  - Opposite-sign internal D-bore clearance (`C = B - D_shaft`, larger bore loosens fit), full-depth `cap_down_bore_up` coupons, `.stl` + `.step` export, and 3D point-in-solid feature gates catching missing D-flats and wrong bore depths.
+- **Photo Intake Gate & Phase-0 Benchmark (`spider_forge/intake.py`, `spider_forge/benchmark.py`)**:
+  - Single-conversion (`value_as_written` + `unit_as_written`) abstention gate, offline replay (`OFFLINE_REPLAY=1`) + `gemini-4-hydrogen` live client, `intake-photo` end-to-end CLI, `eval-intake` benchmark scorer, and `trial-report` paired coupon-vs-full-part discrepancy summary.
 
 ## Quickstart
 

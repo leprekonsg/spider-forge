@@ -37,7 +37,6 @@ def test_out_of_scope_refused_without_logging_unsupported(
 @pytest.mark.parametrize(
     ("description", "part_type"),
     [
-        ("D-shaft replacement volume knob for desktop amp", "d_shaft_knob"),
         ("Split cable grommet for 40 mm desk hole", None),
         ("Desk-edge headphone clip", "desk_clip"),
     ],
@@ -51,6 +50,32 @@ def test_unsupported_rigid_geometry_logged_not_executed(
     assert decision.outcome == "UNSUPPORTED_GEOMETRY"
     assert decision.should_log_unsupported is True
     assert decision.template_name is None
+
+
+def test_d_shaft_knob_routes_missing_evidence_then_template_match():
+    partial = PartRequest(
+        description="D-shaft replacement volume knob for desktop amp",
+        measurements={"shaft_diameter_mm": 6.0},
+    )
+    d_miss = route_request(partial, POLICY)
+    assert d_miss.outcome == "MISSING_EVIDENCE"
+    assert d_miss.template_name == "d_shaft_knob"
+    assert "shaft_flat_thickness_mm" in d_miss.missing_keys
+    assert "shaft_length_mm" in d_miss.missing_keys
+
+    complete = PartRequest(
+        part_type="d_shaft_knob",
+        measurements={
+            "shaft_diameter_mm": 6.0,
+            "shaft_flat_thickness_mm": 4.5,
+            "shaft_length_mm": 12.0,
+            "knob_outer_diameter_mm": 22.0,
+            "knob_height_mm": 16.0,
+        },
+    )
+    d_ok = route_request(complete, POLICY)
+    assert d_ok.outcome == "TEMPLATE_MATCH"
+    assert d_ok.template_name == "d_shaft_knob"
 
 
 @pytest.mark.parametrize(

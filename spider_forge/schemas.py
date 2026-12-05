@@ -184,6 +184,88 @@ class CradleShimClearancePlan(BaseModel):
     coupon_claim: CouponClaim
 
 
+class DShaftKnobInput(BaseModel):
+    """Measured inputs for Template #2 (`d_shaft_knob` — internal D-bore interface)."""
+
+    shaft_diameter_mm: float = Field(gt=0)
+    shaft_diameter_u_mm: float = Field(default=0.1, ge=0)
+    shaft_flat_thickness_mm: float = Field(gt=0)
+    shaft_flat_u_mm: float = Field(default=0.1, ge=0)
+    shaft_length_mm: float = Field(gt=0)
+    shaft_length_u_mm: float = Field(default=0.3, ge=0)
+    knob_outer_diameter_mm: float = Field(gt=0)
+    knob_height_mm: float = Field(gt=0)
+    target_bore_clearance_mm: float | None = Field(default=None, ge=0)
+    evidence_ids: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _validate_d_profile(self) -> DShaftKnobInput:
+        if self.shaft_flat_thickness_mm >= self.shaft_diameter_mm:
+            raise ValueError(
+                f"shaft_flat_thickness_mm ({self.shaft_flat_thickness_mm}) must be strictly "
+                f"less than shaft_diameter_mm ({self.shaft_diameter_mm}) for a D-shaft."
+            )
+        return self
+
+
+class KnobCouponVariantPlan(BaseModel):
+    """One D-shaft coupon variant with explicit positive bore-diameter offsets."""
+
+    label: str
+    bore_diameter_offset_mm: float
+    clearance_delta_mm: float
+    bore_diameter_mm: float
+    bore_flat_thickness_mm: float
+    bore_clearance_nom_mm: float
+    bore_clearance_min_mm: float
+    bore_clearance_max_mm: float
+    flat_clearance_min_mm: float
+    outer_wall_min_mm: float
+    printable: bool
+    binding_risk: bool
+    warnings: list[str] = Field(default_factory=list)
+
+
+class DShaftKnobClearancePlan(BaseModel):
+    """Deterministic signed clearance analysis for an internal D-shaft bore.
+
+    Sign convention (opposite of cradle_shim):
+      bore_clearance_mm = printed_bore_mm - measured_shaft_mm
+      Increasing bore diameter loosens the fit (increases clearance).
+    """
+
+    interface_name: str = "d_shaft_internal_bore"
+    basis: ClearanceBasis = "total"
+    sign_convention: str
+    target_bore_clearance_mm: float
+    min_safe_bore_clearance_mm: float
+    max_acceptable_bore_play_mm: float
+    effective_min_wall_mm: float
+    u_print_mm: float
+    nominal_bore_diameter_mm: float
+    nominal_bore_flat_thickness_mm: float
+    bore_clearance_nom_mm: float
+    bore_clearance_min_mm: float
+    bore_clearance_max_mm: float
+    flat_clearance_nom_mm: float
+    flat_clearance_min_mm: float
+    flat_clearance_max_mm: float
+    bore_depth_mm: float
+    top_cap_thickness_mm: float
+    outer_wall_nom_mm: float
+    outer_wall_min_mm: float
+    knob_outer_diameter_mm: float
+    knob_height_mm: float
+    coupon_outer_diameter_mm: float
+    worst_case_guaranteed_clear: bool
+    binding_risk: bool
+    feasible: bool
+    blocking_reasons: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+    coupon_variants: list[KnobCouponVariantPlan] = Field(default_factory=list)
+    coupon_claim: CouponClaim
+
+
 class FeatureCheckResult(BaseModel):
     name: str
     passed: bool
@@ -227,7 +309,9 @@ class GateReport(BaseModel):
 class ArtifactRecord(BaseModel):
     label: str
     role: ArtifactRole
-    shim_thickness_mm: float
+    shim_thickness_mm: float | None = None
+    bore_diameter_mm: float | None = None
+    bore_flat_thickness_mm: float | None = None
     stl_path: str
     step_path: str | None = None
     cad_backend: str
@@ -244,8 +328,8 @@ class BuildManifest(BaseModel):
     created_at_utc: str
     params_hash: str
     printer_profile: PrinterProfile
-    inputs: CradleShimInput
-    clearance_plan: CradleShimClearancePlan
+    inputs: CradleShimInput | DShaftKnobInput
+    clearance_plan: CradleShimClearancePlan | DShaftKnobClearancePlan
     artifacts: list[ArtifactRecord]
     evidence_ids: list[str] = Field(default_factory=list)
     source_coupon_trial_id: str | None = None

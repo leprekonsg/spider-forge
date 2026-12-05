@@ -25,7 +25,7 @@ from spider_forge.schemas import (
     PrinterProfile,
     VisualCritiqueNote,
 )
-from spider_forge.templates.base import ShimGeometrySpec
+from spider_forge.templates.base import KnobGeometrySpec, ShimGeometrySpec
 
 
 def _quantize(v: tuple[float, float, float]) -> tuple[int, int, int]:
@@ -380,6 +380,143 @@ def evaluate_shim_artifact(
                 actual=f"open={cutout_open}, side_leg={side_leg:.2f} mm",
             )
         )
+
+    failure_reasons: list[str] = []
+    for fc in feature_checks:
+        if not fc.passed:
+            failure_reasons.append(f"feature:{fc.name} ({fc.actual}; expected {fc.expected})")
+    if not mesh_check.is_watertight:
+        failure_reasons.append("mesh:not_watertight")
+    if not mesh_check.is_winding_consistent:
+        failure_reasons.append("mesh:inconsistent_winding")
+    if not mesh_check.is_volume:
+        failure_reasons.append(f"mesh:non_positive_volume ({mesh_check.volume_mm3})")
+    if not mesh_check.bbox_within_tolerance:
+        failure_reasons.append(
+            f"mesh:bbox_mismatch (actual={mesh_check.bbox_mm}, expected={mesh_check.expected_bbox_mm})"
+        )
+
+    return GateReport(
+        artifact_label=spec.label,
+        artifact_role=spec.role,
+        passed=len(failure_reasons) == 0,
+        effective_min_wall_mm=eff_min_wall,
+        feature_checks=feature_checks,
+        mesh_check=mesh_check,
+        visual_critique=visual_critique,
+        failure_reasons=failure_reasons,
+    )
+
+
+def evaluate_knob_artifact(
+    *,
+    spec: KnobGeometrySpec,
+    stl_path: str | Path,
+    profile: PrinterProfile,
+    policy: dict,
+    solid_metrics: dict[str, float] | None = None,
+    visual_critique: VisualCritiqueNote | None = None,
+    force_stdlib_mesh: bool = False,
+) -> GateReport:
+    """Run feature-level D-bore checks (diameter, flat position, depth, wall) + mesh gate.
+
+    Catches functionally broken knobs that still pass watertight + bbox checks
+    (e.g., a circular bore missing its D-flat, a shallow bore, or a through-hole).
+    """
+    cp = policy["templates"]["d_shaft_knob"]["clearance_policy"]
+    bbox_tol = float(cp["bbox_tolerance_mm"])
+    eff_min_wall = profile.effective_min_wall_mm
+    path = Path(stl_path)
+
+    mesh_check = check_stl_mesh(
+        path,
+        spec.expected_bbox_mm,
+        bbox_tolerance_mm=bbox_tol,
+        force_stdlib=force_stdlib_mesh,
+    )
+
+    feature_checks: list[FeatureCheckResult] = []
+    r_bore = spec.bore_radius_mm
+    x_flat = spec.flat_x_mm
+    z_mid = round(spec.top_cap_thickness_mm + spec.bore_depth_mm * 0.5, 6)
+
+    # 1. Reconciled minimum wall thickness (both radial outer wall and top cap)
+    radial_wall_min = round((spec.outer_diameter_mm - spec.bore_diameter_mm) / 2.0 - profile.u_print_mm, 6)
+    cap_wall_min = round(spec.top_cap_thickness_mm - profile.u_print_mm, 6)
+    wall_ok = (radial_wall_min >= eff_min_wall) and (cap_wall_min >= eff_min_wall)
+    feature_checks.append(
+        FeatureCheckResult(
+            name="reconciled_min_wall_thickness",
+            passed=wall_ok,
+            expected=f"radial >= {eff_min_wall:.2f} mm and top_cap >= {eff_min_wall:.2f} mm (after -u_print)",
+            actual=f"radial_min={radial_wall_min:.2f} mm, top_cap_min={cap_wall_min:.2f} mm",
+        )
+    )
+
+    # 2. Bore opening & diameter probes along Y axis (unaffected by +X D-flat)
+    eps_in = min(0.35, max(0.15, (spec.outer_diameter_mm - spec.bore_diameter_mm) * 0.15))
+    eps_out = min(0.35, r_bore * 0.25)
+    bore_probes = [
+        (0.0, 0.0, z_mid),
+        (0.0, r_bore - eps_out, z_mid),
+        (0.0, -(r_bore - eps_out), z_mid),
+        (0.0, r_bore + eps_in, z_mid),
+        (0.0, -(r_bore + eps_in), z_mid),
+    ]
+    c_hit, py_in_bore, ny_in_bore, py_in_wall, ny_in_wall = _points_inside_stl(
+        path, bore_probes, force_stdlib=force_stdlib_mesh
+    )
+    bore_diam_ok = (
+        (not c_hit)
+        and (not py_in_bore)
+        and (not ny_in_bore)
+        and py_in_wall
+        and ny_in_wall
+    )
+    feature_checks.append(
+        FeatureCheckResult(
+            name="bore_diameter_opening",
+            passed=bore_diam_ok,
+            expected=f"open bore diameter {spec.bore_diameter_mm:.2f} mm surrounded by solid wall",
+            actual=f"center_empty={not c_hit}, inside_bore_clear={(not py_in_bore) and (not ny_in_bore)}, wall_solid={py_in_wall and ny_in_wall}",
+        )
+    )
+
+    # 3. D-flat chord presence & position (catches circular bore that lacks the flat!)
+    chord_mid_x = round(0.5 * (x_flat + r_bore), 6)
+    flat_air_x = round(x_flat - min(0.35, max(0.15, (x_flat + r_bore) * 0.15)), 6)
+    chord_solid, flat_air_solid = _points_inside_stl(
+        path,
+        [(chord_mid_x, 0.0, z_mid), (flat_air_x, 0.0, z_mid)],
+        force_stdlib=force_stdlib_mesh,
+    )
+    d_flat_ok = chord_solid and (not flat_air_solid)
+    feature_checks.append(
+        FeatureCheckResult(
+            name="d_flat_present",
+            passed=d_flat_ok,
+            expected=f"solid D-flat chord at x >= {x_flat:.2f} mm (flat thickness {spec.bore_flat_thickness_mm:.2f} mm)",
+            actual=f"flat_chord_solid={chord_solid}, bore_side_of_flat_clear={not flat_air_solid}",
+        )
+    )
+
+    # 4. Blind bore depth & closed top cap (catches wrong depth or through-hole)
+    z_bore_floor_clear = round(spec.top_cap_thickness_mm + min(0.4, spec.bore_depth_mm * 0.15), 6)
+    z_cap_mid = round(spec.top_cap_thickness_mm * 0.5, 6)
+    floor_hit, cap_hit = _points_inside_stl(
+        path,
+        [(0.0, 0.0, z_bore_floor_clear), (0.0, 0.0, z_cap_mid)],
+        force_stdlib=force_stdlib_mesh,
+    )
+    depth_ok = (not floor_hit) and cap_hit
+    feature_checks.append(
+        FeatureCheckResult(
+            name="bore_depth_stop",
+            passed=depth_ok,
+            expected=f"blind bore depth {spec.bore_depth_mm:.2f} mm with {spec.top_cap_thickness_mm:.2f} mm closed top cap",
+            actual=f"bore_reaches_floor={not floor_hit}, top_cap_solid={cap_hit}",
+        )
+    )
 
     failure_reasons: list[str] = []
     for fc in feature_checks:

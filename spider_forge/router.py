@@ -24,6 +24,17 @@ _TEMPLATE_ALIASES: dict[str, tuple[str, ...]] = {
         "dock shim",
         "scanner cradle shim",
     ),
+    "d_shaft_knob": (
+        "d_shaft_knob",
+        "d-shaft knob",
+        "d shaft knob",
+        "d-shaft replacement knob",
+        "replacement knob",
+        "rotary knob",
+        "volume knob",
+        "stove knob",
+        "dial knob",
+    ),
 }
 
 

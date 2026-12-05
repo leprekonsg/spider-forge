@@ -677,9 +677,9 @@ def build_full_shim_from_trial(
         )
 
     source_manifest = get_part_build(conn, trial.part_build_id)
-    if source_manifest is None:
+    if source_manifest is None or not isinstance(source_manifest.inputs, CradleShimInput):
         raise ValueError(
-            f"Source build '{trial.part_build_id}' for trial '{trial_id}' not found."
+            f"Source build '{trial.part_build_id}' for trial '{trial_id}' is not a valid cradle_shim build."
         )
 
     # Match the exact winning coupon artifact from the source manifest
@@ -691,7 +691,7 @@ def build_full_shim_from_trial(
         if trial.variant_label in (art.label, short_name):
             matching_coupon = art
             break
-    if matching_coupon is None:
+    if matching_coupon is None or matching_coupon.shim_thickness_mm is None:
         raise ValueError(
             f"Coupon variant '{trial.variant_label}' not found in source build "
             f"'{source_manifest.build_id}'."

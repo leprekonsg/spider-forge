@@ -1,4 +1,4 @@
-"""Command-line interface for Spider Forge (Weekend-1 deterministic workflow)."""
+"""Command-line interface for Spider Forge (cradle_shim, d_shaft_knob, intake, trials)."""
 
 from __future__ import annotations
 
@@ -14,16 +14,23 @@ from spider_forge.benchmark import load_cases, load_predictions, score_benchmark
 from spider_forge.config import default_printer_profile, load_contract
 from spider_forge.db import (
     connect,
+    get_part_build,
+    get_print_trial,
     import_compatibility_passport,
     log_unsupported_request,
     paired_trial_report,
+    record_measurement_evidence,
     record_print_trial,
     save_part_build,
 )
+from spider_forge.intake import extract_from_photo, gate_intake_extract
 from spider_forge.router import route_request
 from spider_forge.schemas import (
     BuildManifest,
+    CradleShimClearancePlan,
     CradleShimInput,
+    DShaftKnobClearancePlan,
+    DShaftKnobInput,
     PartRequest,
     PrintTrialRecord,
     derive_trial_verdict,
@@ -32,16 +39,34 @@ from spider_forge.templates.cradle_shim import (
     build_cradle_shim_bundle,
     build_full_shim_from_trial,
 )
-from spider_forge.tolerance import plan_cradle_shim
+from spider_forge.templates.d_shaft_knob import (
+    build_d_shaft_knob_bundle,
+    build_full_knob_from_trial,
+)
+from spider_forge.tolerance import plan_cradle_shim, plan_d_shaft_knob
 
 
 def _print_manifest_summary(manifest: BuildManifest) -> None:
     """Print concise status banner to stderr so stdout remains clean machine JSON."""
     p = manifest.clearance_plan
+    if isinstance(p, CradleShimClearancePlan):
+        detail = (
+            f"depth_C_min={p.remaining_clearance_min_mm:.2f} mm "
+            f"| lateral_L_min={p.lateral_clearance_min_mm:.2f} mm "
+            f"| depth_margin_min={p.depth_margin_min_mm:.2f} mm"
+        )
+    elif isinstance(p, DShaftKnobClearancePlan):
+        detail = (
+            f"bore_C_min={p.bore_clearance_min_mm:.2f} mm "
+            f"| flat_C_min={p.flat_clearance_min_mm:.2f} mm "
+            f"| bore_depth={p.bore_depth_mm:.2f} mm"
+        )
+    else:
+        detail = ""
     print(
-        f"[spider-forge] build={manifest.build_id} | cad_gates_passed={manifest.all_gates_passed} "
-        f"| fit_readiness={manifest.fit_readiness} | depth_C_min={p.remaining_clearance_min_mm:.2f} mm "
-        f"| lateral_L_min={p.lateral_clearance_min_mm:.2f} mm | depth_margin_min={p.depth_margin_min_mm:.2f} mm",
+        f"[spider-forge] build={manifest.build_id} | template={manifest.template_name} "
+        f"| cad_gates_passed={manifest.all_gates_passed} | fit_readiness={manifest.fit_readiness} "
+        f"| {detail}",
         file=sys.stderr,
     )
     if manifest.print_condition_mismatches:
@@ -62,16 +87,21 @@ def _print_manifest_summary(manifest: BuildManifest) -> None:
 def _cmd_route(args: argparse.Namespace) -> int:
     policy = load_contract()
     measurements: dict[str, float | None] = {}
-    if args.opening_mm is not None:
-        measurements["usable_opening_mm"] = args.opening_mm
-    if args.device_thickness_mm is not None:
-        measurements["device_thickness_mm"] = args.device_thickness_mm
-    if args.slot_width_mm is not None:
-        measurements["slot_width_mm"] = args.slot_width_mm
-    if args.insertion_depth_mm is not None:
-        measurements["insertion_depth_mm"] = args.insertion_depth_mm
-    if args.cable_cutout_width_mm is not None:
-        measurements["bottom_cable_cutout_width_mm"] = args.cable_cutout_width_mm
+    for flag_attr, key in (
+        ("opening_mm", "usable_opening_mm"),
+        ("device_thickness_mm", "device_thickness_mm"),
+        ("slot_width_mm", "slot_width_mm"),
+        ("insertion_depth_mm", "insertion_depth_mm"),
+        ("cable_cutout_width_mm", "bottom_cable_cutout_width_mm"),
+        ("shaft_diameter_mm", "shaft_diameter_mm"),
+        ("shaft_flat_mm", "shaft_flat_thickness_mm"),
+        ("shaft_length_mm", "shaft_length_mm"),
+        ("knob_od_mm", "knob_outer_diameter_mm"),
+        ("knob_height_mm", "knob_height_mm"),
+    ):
+        val = getattr(args, flag_attr, None)
+        if val is not None:
+            measurements[key] = val
 
     req = PartRequest(
         description=args.description,
@@ -110,6 +140,20 @@ def _shim_input_from_args(args: argparse.Namespace) -> CradleShimInput:
         bottom_cable_cutout_width_mm=args.cable_cutout_width_mm,
         retainer_lip=not args.no_retainer_lip,
         target_clearance_mm=args.target_clearance_mm,
+    )
+
+
+def _knob_input_from_args(args: argparse.Namespace) -> DShaftKnobInput:
+    return DShaftKnobInput(
+        shaft_diameter_mm=args.shaft_diameter_mm,
+        shaft_diameter_u_mm=args.shaft_diameter_u_mm,
+        shaft_flat_thickness_mm=args.shaft_flat_mm,
+        shaft_flat_u_mm=args.shaft_flat_u_mm,
+        shaft_length_mm=args.shaft_length_mm,
+        shaft_length_u_mm=args.shaft_length_u_mm,
+        knob_outer_diameter_mm=args.knob_od_mm,
+        knob_height_mm=args.knob_height_mm,
+        target_bore_clearance_mm=args.target_bore_clearance_mm,
     )
 
 
@@ -154,16 +198,64 @@ def _cmd_build_shim(args: argparse.Namespace) -> int:
     return 0 if manifest.all_gates_passed else 1
 
 
+def _cmd_plan_knob(args: argparse.Namespace) -> int:
+    policy = load_contract()
+    profile = default_printer_profile(policy)
+    try:
+        inputs = _knob_input_from_args(args)
+    except (ValidationError, ValueError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    plan = plan_d_shaft_knob(inputs, profile, policy)
+    print(plan.model_dump_json(indent=2))
+    return 0 if plan.feasible else 1
+
+
+def _cmd_build_knob(args: argparse.Namespace) -> int:
+    policy = load_contract()
+    profile = default_printer_profile(policy)
+    try:
+        inputs = _knob_input_from_args(args)
+        manifest = build_d_shaft_knob_bundle(
+            inputs,
+            profile,
+            policy,
+            args.out_dir,
+            coupons_only=args.coupons_only,
+        )
+    except (ValidationError, ValueError, RuntimeError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    db_path = Path(args.db) if args.db else (Path(args.out_dir) / "forge.db")
+    conn = connect(db_path)
+    try:
+        save_part_build(conn, manifest)
+    finally:
+        conn.close()
+
+    _print_manifest_summary(manifest)
+    print(manifest.model_dump_json(indent=2))
+    return 0 if manifest.all_gates_passed else 1
+
+
 def _cmd_promote_coupon(args: argparse.Namespace) -> int:
     policy = load_contract()
     conn = connect(args.db)
     try:
+        trial = get_print_trial(conn, args.trial_id)
+        if trial is None:
+            raise ValueError(f"Print trial '{args.trial_id}' not found in database.")
+        source_manifest = get_part_build(conn, trial.part_build_id)
+        if source_manifest is None:
+            raise ValueError(f"Source build '{trial.part_build_id}' not found in database.")
+
         intended_profile = None
         if any(
             x is not None
             for x in (args.printer_profile_id, args.material, args.slicer_profile)
         ):
-            base = default_printer_profile(policy)
+            base = source_manifest.printer_profile
             updates = {}
             if args.printer_profile_id is not None:
                 updates["id"] = args.printer_profile_id
@@ -173,15 +265,25 @@ def _cmd_promote_coupon(args: argparse.Namespace) -> int:
                 updates["slicer_profile"] = args.slicer_profile
             intended_profile = base.model_copy(update=updates)
 
-        manifest = build_full_shim_from_trial(
-            conn,
-            trial_id=args.trial_id,
-            out_dir=args.out_dir,
-            policy=policy,
-            intended_profile=intended_profile,
-            intended_orientation=args.orientation,
-        )
-    except ValueError as exc:
+        if source_manifest.template_name == "d_shaft_knob":
+            manifest = build_full_knob_from_trial(
+                conn,
+                trial_id=args.trial_id,
+                out_dir=args.out_dir,
+                policy=policy,
+                intended_profile=intended_profile,
+                intended_orientation=args.orientation,
+            )
+        else:
+            manifest = build_full_shim_from_trial(
+                conn,
+                trial_id=args.trial_id,
+                out_dir=args.out_dir,
+                policy=policy,
+                intended_profile=intended_profile,
+                intended_orientation=args.orientation,
+            )
+    except (ValueError, RuntimeError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
     finally:
@@ -190,6 +292,167 @@ def _cmd_promote_coupon(args: argparse.Namespace) -> int:
     _print_manifest_summary(manifest)
     print(manifest.model_dump_json(indent=2))
     return 0 if manifest.all_gates_passed else 1
+
+
+def _parse_answers(raw_answers: list[str]) -> dict[str, float]:
+    parsed: dict[str, float] = {}
+    for item in raw_answers:
+        if "=" not in item:
+            raise ValueError(f"Invalid --answer '{item}'; expected KEY=VALUE_MM.")
+        k, v_str = item.split("=", 1)
+        k = k.strip()
+        if not k:
+            raise ValueError(f"Empty key in --answer '{item}'.")
+        parsed[k] = float(v_str.strip())
+    return parsed
+
+
+def _cmd_intake_photo(args: argparse.Namespace) -> int:
+    """Photo intake -> abstention gate -> optional user answers -> SQLite evidence -> build."""
+    policy = load_contract()
+    profile = default_printer_profile(policy)
+    try:
+        extract = extract_from_photo(
+            args.image or "replay_placeholder.jpg",
+            model=args.model,
+            thinking_level=args.thinking_level,
+            replay_path=args.replay,
+        )
+        gated = gate_intake_extract(extract, policy)
+        answers = _parse_answers(args.answer)
+    except (ValidationError, ValueError, RuntimeError, FileNotFoundError, OSError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    merged_measurements = dict(gated.accepted_measurements)
+    merged_uncertainties = dict(gated.accepted_uncertainties_mm)
+    for k, val in answers.items():
+        merged_measurements[k] = val
+        merged_uncertainties[k] = args.answer_uncertainty_mm
+
+    evidence_ids: list[str] = []
+    if args.db:
+        conn = connect(args.db)
+        try:
+            for k, val in gated.accepted_measurements.items():
+                eid = record_measurement_evidence(
+                    conn,
+                    predicate=k,
+                    dependencies={"source_image": str(args.image or args.replay)},
+                    value_mm=val,
+                    uncertainty_mm=gated.accepted_uncertainties_mm.get(k),
+                    source="MODEL_PHOTO_READ",
+                    read_label="photo_intake",
+                )
+                evidence_ids.append(eid)
+            for k, val in answers.items():
+                eid = record_measurement_evidence(
+                    conn,
+                    predicate=k,
+                    dependencies={"origin": "followup_answer"},
+                    value_mm=val,
+                    uncertainty_mm=args.answer_uncertainty_mm,
+                    source="USER_MEASUREMENT",
+                    read_label="user_followup",
+                )
+                evidence_ids.append(eid)
+        finally:
+            conn.close()
+
+    req = PartRequest(
+        description=extract.description,
+        part_type=extract.part_type,
+        measurements=dict(merged_measurements),
+        uncertainties_mm=dict(merged_uncertainties),
+        charging_required=extract.charging_required,
+        evidence_ids=evidence_ids,
+    )
+    decision = route_request(req, policy)
+
+    if decision.should_log_unsupported and args.db:
+        conn = connect(args.db)
+        try:
+            log_unsupported_request(
+                conn,
+                part_type=req.part_type,
+                description=req.description,
+                measurements=req.measurements,
+                reason=decision.reason,
+            )
+        finally:
+            conn.close()
+
+    payload: dict = {
+        "accepted_from_photo": gated.accepted_measurements,
+        "rejected_from_photo": [r.model_dump() for r in gated.rejected_candidates],
+        "user_followup_answers": answers,
+        "merged_measurements": merged_measurements,
+        "evidence_ids": evidence_ids,
+        "route_decision": decision.model_dump(),
+        "build_manifest": None,
+    }
+
+    if decision.outcome == "TEMPLATE_MATCH" and args.build_out_dir:
+        try:
+            if decision.template_name == "cradle_shim":
+                shim_inp = CradleShimInput(
+                    usable_opening_mm=merged_measurements["usable_opening_mm"],
+                    opening_u_mm=merged_uncertainties.get("usable_opening_mm", 0.5),
+                    device_thickness_mm=merged_measurements["device_thickness_mm"],
+                    device_u_mm=merged_uncertainties.get("device_thickness_mm", 0.3),
+                    slot_width_mm=merged_measurements["slot_width_mm"],
+                    slot_width_u_mm=merged_uncertainties.get("slot_width_mm", 0.5),
+                    insertion_depth_mm=merged_measurements["insertion_depth_mm"],
+                    insertion_depth_u_mm=merged_uncertainties.get("insertion_depth_mm", 0.5),
+                    charging_required=extract.charging_required,
+                    bottom_cable_cutout_width_mm=merged_measurements.get(
+                        "bottom_cable_cutout_width_mm"
+                    ),
+                    evidence_ids=evidence_ids,
+                )
+                manifest = build_cradle_shim_bundle(
+                    shim_inp,
+                    profile,
+                    policy,
+                    args.build_out_dir,
+                    coupons_only=True,
+                )
+            elif decision.template_name == "d_shaft_knob":
+                knob_inp = DShaftKnobInput(
+                    shaft_diameter_mm=merged_measurements["shaft_diameter_mm"],
+                    shaft_diameter_u_mm=merged_uncertainties.get("shaft_diameter_mm", 0.1),
+                    shaft_flat_thickness_mm=merged_measurements["shaft_flat_thickness_mm"],
+                    shaft_flat_u_mm=merged_uncertainties.get("shaft_flat_thickness_mm", 0.1),
+                    shaft_length_mm=merged_measurements["shaft_length_mm"],
+                    shaft_length_u_mm=merged_uncertainties.get("shaft_length_mm", 0.3),
+                    knob_outer_diameter_mm=merged_measurements["knob_outer_diameter_mm"],
+                    knob_height_mm=merged_measurements["knob_height_mm"],
+                    evidence_ids=evidence_ids,
+                )
+                manifest = build_d_shaft_knob_bundle(
+                    knob_inp,
+                    profile,
+                    policy,
+                    args.build_out_dir,
+                    coupons_only=True,
+                )
+            else:
+                raise ValueError(f"Unsupported template for auto-build: {decision.template_name}")
+        except (ValidationError, ValueError, RuntimeError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+
+        db_path = Path(args.db) if args.db else (Path(args.build_out_dir) / "forge.db")
+        conn = connect(db_path)
+        try:
+            save_part_build(conn, manifest)
+        finally:
+            conn.close()
+        _print_manifest_summary(manifest)
+        payload["build_manifest"] = manifest.model_dump()
+
+    print(json.dumps(payload, indent=2))
+    return 0 if decision.outcome == "TEMPLATE_MATCH" else 2
 
 
 def _cmd_record_trial(args: argparse.Namespace) -> int:
@@ -285,6 +548,18 @@ def _add_shim_measurement_flags(parser: argparse.ArgumentParser, required: bool)
     parser.add_argument("--target-clearance-mm", type=float, default=None)
 
 
+def _add_knob_measurement_flags(parser: argparse.ArgumentParser, required: bool) -> None:
+    parser.add_argument("--shaft-diameter-mm", type=float, required=required)
+    parser.add_argument("--shaft-diameter-u-mm", type=float, default=0.1)
+    parser.add_argument("--shaft-flat-mm", type=float, required=required)
+    parser.add_argument("--shaft-flat-u-mm", type=float, default=0.1)
+    parser.add_argument("--shaft-length-mm", type=float, required=required)
+    parser.add_argument("--shaft-length-u-mm", type=float, default=0.3)
+    parser.add_argument("--knob-od-mm", type=float, required=required)
+    parser.add_argument("--knob-height-mm", type=float, required=required)
+    parser.add_argument("--target-bore-clearance-mm", type=float, default=None)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="spider-forge",
@@ -297,13 +572,37 @@ def build_parser() -> argparse.ArgumentParser:
     p_route.add_argument("--description", default="")
     p_route.add_argument("--db", default=None, help="Optional SQLite DB to log unsupported requests")
     _add_shim_measurement_flags(p_route, required=False)
+    _add_knob_measurement_flags(p_route, required=False)
     p_route.set_defaults(func=_cmd_route)
+
+    p_intake = sub.add_parser(
+        "intake-photo",
+        help="Run photo/replay intake abstention gate, answer missing dims, and optionally build coupons",
+    )
+    p_intake.add_argument("--image", default=None, help="Path to part photo (live mode)")
+    p_intake.add_argument("--replay", default=None, help="Path to recorded PhotoIntakeExtract JSON")
+    p_intake.add_argument("--model", default="gemini-4-hydrogen")
+    p_intake.add_argument("--thinking-level", default="low")
+    p_intake.add_argument(
+        "--answer",
+        action="append",
+        default=[],
+        help="Answer a missing measurement as KEY=VALUE_MM (repeatable).",
+    )
+    p_intake.add_argument("--answer-uncertainty-mm", type=float, default=0.2)
+    p_intake.add_argument("--db", default=None, help="Optional SQLite DB to record evidence & builds")
+    p_intake.add_argument(
+        "--build-out-dir",
+        default=None,
+        help="If route resolves to TEMPLATE_MATCH, export coupons into this directory.",
+    )
+    p_intake.set_defaults(func=_cmd_intake_photo)
 
     p_plan = sub.add_parser("plan-shim", help="Compute signed clearance & coupon schedule for cradle_shim")
     _add_shim_measurement_flags(p_plan, required=True)
     p_plan.set_defaults(func=_cmd_plan_shim)
 
-    p_build = sub.add_parser("build-shim", help="Build coupons (and optionally full shim) and gate")
+    p_build = sub.add_parser("build-shim", help="Build cradle_shim coupons (and optionally full shim) and gate")
     _add_shim_measurement_flags(p_build, required=True)
     p_build.add_argument("--out-dir", required=True)
     p_build.add_argument("--db", default=None, help="SQLite DB path (defaults to <out-dir>/forge.db)")
@@ -314,9 +613,20 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_build.set_defaults(func=_cmd_build_shim)
 
+    p_plan_k = sub.add_parser("plan-knob", help="Compute signed D-bore clearance & coupon schedule for d_shaft_knob")
+    _add_knob_measurement_flags(p_plan_k, required=True)
+    p_plan_k.set_defaults(func=_cmd_plan_knob)
+
+    p_build_k = sub.add_parser("build-knob", help="Build d_shaft_knob coupons (and optionally full knob) and gate")
+    _add_knob_measurement_flags(p_build_k, required=True)
+    p_build_k.add_argument("--out-dir", required=True)
+    p_build_k.add_argument("--db", default=None, help="SQLite DB path (defaults to <out-dir>/forge.db)")
+    p_build_k.add_argument("--coupons-only", action="store_true")
+    p_build_k.set_defaults(func=_cmd_build_knob)
+
     p_promote = sub.add_parser(
         "promote-coupon",
-        help="Generate the final full_shim directly from a recorded PASS coupon trial",
+        help="Generate the final full part (shim or knob) directly from a recorded PASS coupon trial",
     )
     p_promote.add_argument("--db", required=True)
     p_promote.add_argument("--trial-id", required=True)
