@@ -172,6 +172,56 @@ def test_knob_gate_catches_shallow_bore_depth_even_when_watertight(tmp_path: Pat
     assert any("feature:bore_depth_stop" in r for r in report.failure_reasons)
 
 
+@pytest.mark.parametrize(
+    ("actual_bore_d", "actual_flat_t"),
+    [
+        (5.85, 4.35),  # 0.40 mm undersized (smaller than 6.0 mm shaft!)
+        (6.45, 4.95),  # 0.20 mm adjacent coupon mix-up
+    ],
+)
+def test_knob_gate_catches_undersized_and_adjacent_coupon_bore_errors(
+    tmp_path: Path,
+    actual_bore_d: float,
+    actual_flat_t: float,
+):
+    """Cross-section bore measurement catches 5.85 mm undersized bore and 0.20 mm coupon mix-ups."""
+    wrong_spec = KnobGeometrySpec(
+        label="coupon_nominal",
+        role="coupon",
+        outer_diameter_mm=12.45,
+        total_height_mm=16.0,
+        bore_diameter_mm=actual_bore_d,
+        bore_flat_thickness_mm=actual_flat_t,
+        bore_depth_mm=12.9,
+        top_cap_thickness_mm=3.1,
+    )
+    stl_path = tmp_path / f"bore_{actual_bore_d}.stl"
+    step_path = tmp_path / f"bore_{actual_bore_d}.step"
+    _export_knob_with_build123d(wrong_spec, stl_path, step_path)
+
+    expected_spec = KnobGeometrySpec(
+        label="coupon_nominal",
+        role="coupon",
+        outer_diameter_mm=12.45,
+        total_height_mm=16.0,
+        bore_diameter_mm=6.25,
+        bore_flat_thickness_mm=4.75,
+        bore_depth_mm=12.9,
+        top_cap_thickness_mm=3.1,
+    )
+    report = evaluate_knob_artifact(
+        spec=expected_spec,
+        stl_path=stl_path,
+        profile=PROFILE,
+        policy=POLICY,
+    )
+    assert report.mesh_check.is_watertight is True
+    assert report.mesh_check.bbox_within_tolerance is True
+    assert report.passed is False
+    assert any("feature:bore_diameter_opening" in r for r in report.failure_reasons)
+    assert any("feature:d_flat_present" in r for r in report.failure_reasons)
+
+
 def test_cli_knob_coupon_to_unified_promote_coupon_loop(tmp_path: Path, capsys):
     db_path = tmp_path / "forge.db"
     rc_build = cli_main(
@@ -192,6 +242,7 @@ def test_cli_knob_coupon_to_unified_promote_coupon_loop(tmp_path: Path, capsys):
     assert coupon_manifest["fit_readiness"] == "COUPON_REQUIRED"
     assert len(coupon_manifest["artifacts"]) == 3
 
+    # Omit --orientation: record-trial must default to the knob build's cap_down_bore_up
     rc_trial = cli_main(
         [
             "record-trial",
@@ -199,7 +250,6 @@ def test_cli_knob_coupon_to_unified_promote_coupon_loop(tmp_path: Path, capsys):
             "--build-id", coupon_manifest["build_id"],
             "--role", "coupon",
             "--variant", "looser_0p2mm",
-            "--orientation", "cap_down_bore_up",
             "--slicer-seconds", "300",
             "--seats-fully",
             "--play-removed",
@@ -207,7 +257,9 @@ def test_cli_knob_coupon_to_unified_promote_coupon_loop(tmp_path: Path, capsys):
         ]
     )
     assert rc_trial == 0
-    trial_id = json.loads(capsys.readouterr().out)["id"]
+    trial_out = json.loads(capsys.readouterr().out)
+    assert trial_out["print_orientation"] == "cap_down_bore_up"
+    trial_id = trial_out["id"]
 
     # Unified `promote-coupon` detects d_shaft_knob and builds exact 6.45 mm full_knob
     rc_promote = cli_main(

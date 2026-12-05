@@ -388,3 +388,49 @@ def test_intake_photo_cli_incomplete_photo_to_answered_coupon_build(
     assert manifest["evidence_ids"] == out_ok["evidence_ids"]
     assert len(manifest["artifacts"]) == 3
     assert (out_dir / "manifest.json").exists()
+
+
+def test_intake_photo_preserves_provenance_without_explicit_db_and_rejects_bundle(
+    tmp_path: Path, monkeypatch, capsys
+):
+    monkeypatch.setenv("OFFLINE_REPLAY", "1")
+
+    # 1. Benchmark bundle JSON must be rejected with a format error (not silently UNSUPPORTED_GEOMETRY)
+    bundle_path = REPO_ROOT / "benchmarks" / "sample_predictions_replay.json"
+    rc_bundle = cli_main(["intake-photo", "--replay", str(bundle_path)])
+    assert rc_bundle == 1
+    assert "ERROR:" in capsys.readouterr().err
+
+    # 2. Single-photo fixture with --build-out-dir and NO --db persists evidence into <out-dir>/forge.db
+    single_photo = REPO_ROOT / "benchmarks" / "sample_photo_replay.json"
+    out_dir = tmp_path / "auto_db_build"
+    rc_ok = cli_main(
+        [
+            "intake-photo",
+            "--replay", str(single_photo),
+            "--answer", "device_thickness_mm=11.4",
+            "--answer", "insertion_depth_mm=28.0",
+            "--build-out-dir", str(out_dir),
+        ]
+    )
+    assert rc_ok == 0
+    payload = json.loads(capsys.readouterr().out)
+    manifest = payload["build_manifest"]
+    assert manifest is not None
+    assert len(manifest["evidence_ids"]) == 4
+
+    # Verify every evidence_id in manifest resolves to its recorded photo/user row in <out-dir>/forge.db
+    conn = connect(out_dir / "forge.db")
+    try:
+        rows = {
+            r["id"]: (r["predicate"], json.loads(r["value_json"]), r["source"])
+            for r in conn.execute("SELECT id, predicate, value_json, source FROM evidence").fetchall()
+        }
+        assert set(manifest["evidence_ids"]) == set(rows.keys())
+        by_pred = {pred: (val, src) for pred, val, src in rows.values()}
+        assert by_pred["usable_opening_mm"] == (17.0, "MODEL_PHOTO_READ")
+        assert by_pred["slot_width_mm"] == (78.0, "MODEL_PHOTO_READ")
+        assert by_pred["device_thickness_mm"] == (11.4, "USER_MEASUREMENT")
+        assert by_pred["insertion_depth_mm"] == (28.0, "USER_MEASUREMENT")
+    finally:
+        conn.close()

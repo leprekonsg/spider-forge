@@ -20,7 +20,7 @@ import os
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from spider_forge.router import route_request
 from spider_forge.schemas import PartRequest, RouteDecision
@@ -46,6 +46,8 @@ class IntakeDimensionCandidate(BaseModel):
     can never be double-converted.
     """
 
+    model_config = ConfigDict(extra="forbid")
+
     key: str = Field(
         description="Canonical measurement key (e.g. usable_opening_mm, device_thickness_mm, slot_width_mm, insertion_depth_mm, bottom_cable_cutout_width_mm)."
     )
@@ -70,6 +72,8 @@ class IntakeDimensionCandidate(BaseModel):
 
 class PhotoIntakeExtract(BaseModel):
     """Structured multimodal extraction payload returned by Gemini or replay fixture."""
+
+    model_config = ConfigDict(extra="forbid")
 
     part_type: str | None = Field(
         default=None,

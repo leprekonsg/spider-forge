@@ -330,9 +330,15 @@ def _cmd_intake_photo(args: argparse.Namespace) -> int:
         merged_measurements[k] = val
         merged_uncertainties[k] = args.answer_uncertainty_mm
 
+    db_path = (
+        Path(args.db)
+        if args.db
+        else (Path(args.build_out_dir) / "forge.db" if args.build_out_dir else None)
+    )
+
     evidence_ids: list[str] = []
-    if args.db:
-        conn = connect(args.db)
+    if db_path is not None:
+        conn = connect(db_path)
         try:
             for k, val in gated.accepted_measurements.items():
                 eid = record_measurement_evidence(
@@ -369,8 +375,8 @@ def _cmd_intake_photo(args: argparse.Namespace) -> int:
     )
     decision = route_request(req, policy)
 
-    if decision.should_log_unsupported and args.db:
-        conn = connect(args.db)
+    if decision.should_log_unsupported and db_path is not None:
+        conn = connect(db_path)
         try:
             log_unsupported_request(
                 conn,
@@ -442,8 +448,8 @@ def _cmd_intake_photo(args: argparse.Namespace) -> int:
             print(f"ERROR: {exc}", file=sys.stderr)
             return 1
 
-        db_path = Path(args.db) if args.db else (Path(args.build_out_dir) / "forge.db")
-        conn = connect(db_path)
+        save_db_path = db_path if db_path is not None else (Path(args.build_out_dir) / "forge.db")
+        conn = connect(save_db_path)
         try:
             save_part_build(conn, manifest)
         finally:
@@ -465,25 +471,31 @@ def _cmd_record_trial(args: argparse.Namespace) -> int:
     )
 
     try:
-        trial = PrintTrialRecord(
-            id=f"trl_{uuid.uuid4().hex[:12]}",
-            part_build_id=args.build_id,
-            artifact_role=args.role,
-            variant_label=args.variant,
-            printer_profile_id=args.printer_profile_id or profile.id,
-            material=args.material or profile.material,
-            print_orientation=args.orientation,
-            slicer_profile=args.slicer_profile or profile.slicer_profile,
-            slicer_estimate_seconds=args.slicer_seconds,
-            seats_fully=args.seats_fully,
-            play_removed=args.play_removed,
-            removable_by_hand=args.removable_by_hand,
-            verdict=verdict,
-            verdict_override_reason=args.override_reason,
-            notes=args.notes,
-        )
         conn = connect(args.db)
         try:
+            source_manifest = get_part_build(conn, args.build_id)
+            orientation = args.orientation or (
+                source_manifest.intended_print_orientation
+                if source_manifest is not None
+                else "flat_front"
+            )
+            trial = PrintTrialRecord(
+                id=f"trl_{uuid.uuid4().hex[:12]}",
+                part_build_id=args.build_id,
+                artifact_role=args.role,
+                variant_label=args.variant,
+                printer_profile_id=args.printer_profile_id or profile.id,
+                material=args.material or profile.material,
+                print_orientation=orientation,
+                slicer_profile=args.slicer_profile or profile.slicer_profile,
+                slicer_estimate_seconds=args.slicer_seconds,
+                seats_fully=args.seats_fully,
+                play_removed=args.play_removed,
+                removable_by_hand=args.removable_by_hand,
+                verdict=verdict,
+                verdict_override_reason=args.override_reason,
+                notes=args.notes,
+            )
             record_print_trial(conn, trial)
         finally:
             conn.close()
@@ -642,7 +654,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_trial.add_argument("--build-id", required=True)
     p_trial.add_argument("--role", choices=("coupon", "full_part"), required=True)
     p_trial.add_argument("--variant", required=True)
-    p_trial.add_argument("--orientation", default="flat_front")
+    p_trial.add_argument(
+        "--orientation",
+        default=None,
+        help="Defaults to the source build's intended print orientation when omitted.",
+    )
     p_trial.add_argument("--printer-profile-id", default=None)
     p_trial.add_argument("--material", default=None)
     p_trial.add_argument("--slicer-profile", default=None)

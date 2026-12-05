@@ -408,6 +408,89 @@ def evaluate_shim_artifact(
     )
 
 
+def _iter_stl_triangles(stl_path: Path):
+    """Yield `(v0, v1, v2)` vertex tuples from a binary STL."""
+    data = stl_path.read_bytes()
+    tri_count = struct.unpack_from("<I", data, 80)[0]
+    offset = 84
+    for _ in range(tri_count):
+        vals = struct.unpack_from("<12fH", data, offset)
+        offset += 50
+        yield (
+            (vals[3], vals[4], vals[5]),
+            (vals[6], vals[7], vals[8]),
+            (vals[9], vals[10], vals[11]),
+        )
+
+
+def _horizontal_section_points(
+    stl_path: Path,
+    z_plane: float,
+) -> list[tuple[float, float]]:
+    """Compute exact (x, y) intersection points of an STL mesh with plane Z = z_plane."""
+    pts: list[tuple[float, float]] = []
+    eps = 1e-7
+    for v0, v1, v2 in _iter_stl_triangles(stl_path):
+        verts = (v0, v1, v2)
+        for i in range(3):
+            a = verts[i]
+            b = verts[(i + 1) % 3]
+            za = a[2] - z_plane
+            zb = b[2] - z_plane
+            if abs(za) <= eps:
+                pts.append((a[0], a[1]))
+            elif (za < 0.0 < zb) or (zb < 0.0 < za):
+                t = -za / (zb - za)
+                pts.append((a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])))
+    return pts
+
+
+def _measure_knob_inner_bore_geometry(
+    stl_path: Path,
+    spec: KnobGeometrySpec,
+) -> dict[str, float | None]:
+    """Measure actual exported D-bore diameter, flat position, and blind depth from the STL."""
+    z_mid = spec.top_cap_thickness_mm + spec.bore_depth_mm * 0.5
+    sec_pts = _horizontal_section_points(stl_path, z_mid)
+    # Partition inner bore vs outer cylinder halfway between expected bore and outer radii
+    r_split = 0.5 * (spec.bore_radius_mm + spec.outer_diameter_mm / 2.0)
+    r_split_sq = r_split * r_split
+
+    inner_pts = [p for p in sec_pts if (p[0] * p[0] + p[1] * p[1]) < r_split_sq]
+    if not inner_pts:
+        return {
+            "bore_diameter_mm": None,
+            "bore_back_x_mm": None,
+            "flat_x_mm": None,
+            "bore_flat_thickness_mm": None,
+            "bore_depth_mm": None,
+        }
+
+    min_y = min(p[1] for p in inner_pts)
+    max_y = max(p[1] for p in inner_pts)
+    min_x = min(p[0] for p in inner_pts)
+    max_x = max(p[0] for p in inner_pts)
+
+    # Measure blind bore floor Z from inner-cavity vertices strictly above the bottom bed face (z > 0.05)
+    inner_zs: list[float] = []
+    max_z = 0.0
+    for v0, v1, v2 in _iter_stl_triangles(stl_path):
+        for vx, vy, vz in (v0, v1, v2):
+            if vz > max_z:
+                max_z = vz
+            if (vx * vx + vy * vy) < r_split_sq and vz > 0.05:
+                inner_zs.append(vz)
+
+    bore_depth = round(max_z - min(inner_zs), 6) if inner_zs else None
+    return {
+        "bore_diameter_mm": round(max_y - min_y, 6),
+        "bore_back_x_mm": round(min_x, 6),
+        "flat_x_mm": round(max_x, 6),
+        "bore_flat_thickness_mm": round(max_x - min_x, 6),
+        "bore_depth_mm": bore_depth,
+    }
+
+
 def evaluate_knob_artifact(
     *,
     spec: KnobGeometrySpec,
@@ -418,13 +501,15 @@ def evaluate_knob_artifact(
     visual_critique: VisualCritiqueNote | None = None,
     force_stdlib_mesh: bool = False,
 ) -> GateReport:
-    """Run feature-level D-bore checks (diameter, flat position, depth, wall) + mesh gate.
+    """Run exact cross-section D-bore measurements (diameter, flat, depth, wall) + mesh gate.
 
-    Catches functionally broken knobs that still pass watertight + bbox checks
-    (e.g., a circular bore missing its D-flat, a shallow bore, or a through-hole).
+    Measures the exported bore directly on a horizontal cross-section with tight
+    tolerance (`feature_tolerance_mm`, default 0.08 mm < half of the 0.20 mm
+    coupon spacing) so adjacent coupons or undersized bores cannot slip through.
     """
     cp = policy["templates"]["d_shaft_knob"]["clearance_policy"]
     bbox_tol = float(cp["bbox_tolerance_mm"])
+    feat_tol = float(cp.get("feature_tolerance_mm", 0.08))
     eff_min_wall = profile.effective_min_wall_mm
     path = Path(stl_path)
 
@@ -436,12 +521,13 @@ def evaluate_knob_artifact(
     )
 
     feature_checks: list[FeatureCheckResult] = []
-    r_bore = spec.bore_radius_mm
-    x_flat = spec.flat_x_mm
+    measured = _measure_knob_inner_bore_geometry(path, spec)
     z_mid = round(spec.top_cap_thickness_mm + spec.bore_depth_mm * 0.5, 6)
 
     # 1. Reconciled minimum wall thickness (both radial outer wall and top cap)
-    radial_wall_min = round((spec.outer_diameter_mm - spec.bore_diameter_mm) / 2.0 - profile.u_print_mm, 6)
+    radial_wall_min = round(
+        (spec.outer_diameter_mm - spec.bore_diameter_mm) / 2.0 - profile.u_print_mm, 6
+    )
     cap_wall_min = round(spec.top_cap_thickness_mm - profile.u_print_mm, 6)
     wall_ok = (radial_wall_min >= eff_min_wall) and (cap_wall_min >= eff_min_wall)
     feature_checks.append(
@@ -453,68 +539,78 @@ def evaluate_knob_artifact(
         )
     )
 
-    # 2. Bore opening & diameter probes along Y axis (unaffected by +X D-flat)
-    eps_in = min(0.35, max(0.15, (spec.outer_diameter_mm - spec.bore_diameter_mm) * 0.15))
-    eps_out = min(0.35, r_bore * 0.25)
-    bore_probes = [
-        (0.0, 0.0, z_mid),
-        (0.0, r_bore - eps_out, z_mid),
-        (0.0, -(r_bore - eps_out), z_mid),
-        (0.0, r_bore + eps_in, z_mid),
-        (0.0, -(r_bore + eps_in), z_mid),
-    ]
-    c_hit, py_in_bore, ny_in_bore, py_in_wall, ny_in_wall = _points_inside_stl(
-        path, bore_probes, force_stdlib=force_stdlib_mesh
-    )
+    # 2. Exact cross-section bore diameter + center-open check
+    center_solid = _points_inside_stl(
+        path, [(0.0, 0.0, z_mid)], force_stdlib=force_stdlib_mesh
+    )[0]
+    meas_d = measured["bore_diameter_mm"]
     bore_diam_ok = (
-        (not c_hit)
-        and (not py_in_bore)
-        and (not ny_in_bore)
-        and py_in_wall
-        and ny_in_wall
+        (not center_solid)
+        and (meas_d is not None)
+        and abs(meas_d - spec.bore_diameter_mm) <= feat_tol
     )
     feature_checks.append(
         FeatureCheckResult(
             name="bore_diameter_opening",
             passed=bore_diam_ok,
-            expected=f"open bore diameter {spec.bore_diameter_mm:.2f} mm surrounded by solid wall",
-            actual=f"center_empty={not c_hit}, inside_bore_clear={(not py_in_bore) and (not ny_in_bore)}, wall_solid={py_in_wall and ny_in_wall}",
+            expected=f"{spec.bore_diameter_mm:.2f} mm ± {feat_tol:.2f} mm (center open)",
+            actual=(
+                f"{meas_d:.3f} mm (center_empty={not center_solid})"
+                if meas_d is not None
+                else f"no inner bore contour detected (center_empty={not center_solid})"
+            ),
         )
     )
 
-    # 3. D-flat chord presence & position (catches circular bore that lacks the flat!)
-    chord_mid_x = round(0.5 * (x_flat + r_bore), 6)
-    flat_air_x = round(x_flat - min(0.35, max(0.15, (x_flat + r_bore) * 0.15)), 6)
-    chord_solid, flat_air_solid = _points_inside_stl(
-        path,
-        [(chord_mid_x, 0.0, z_mid), (flat_air_x, 0.0, z_mid)],
-        force_stdlib=force_stdlib_mesh,
+    # 3. Exact cross-section D-flat position and across-flat thickness
+    meas_flat_x = measured["flat_x_mm"]
+    meas_flat_t = measured["bore_flat_thickness_mm"]
+    d_flat_ok = (
+        meas_flat_x is not None
+        and meas_flat_t is not None
+        and abs(meas_flat_x - spec.flat_x_mm) <= feat_tol
+        and abs(meas_flat_t - spec.bore_flat_thickness_mm) <= feat_tol
     )
-    d_flat_ok = chord_solid and (not flat_air_solid)
     feature_checks.append(
         FeatureCheckResult(
             name="d_flat_present",
             passed=d_flat_ok,
-            expected=f"solid D-flat chord at x >= {x_flat:.2f} mm (flat thickness {spec.bore_flat_thickness_mm:.2f} mm)",
-            actual=f"flat_chord_solid={chord_solid}, bore_side_of_flat_clear={not flat_air_solid}",
+            expected=(
+                f"flat_x={spec.flat_x_mm:.2f} mm ± {feat_tol:.2f} mm, "
+                f"across_flat={spec.bore_flat_thickness_mm:.2f} mm ± {feat_tol:.2f} mm"
+            ),
+            actual=(
+                f"flat_x={meas_flat_x:.3f} mm, across_flat={meas_flat_t:.3f} mm"
+                if meas_flat_x is not None and meas_flat_t is not None
+                else "no inner bore contour detected"
+            ),
         )
     )
 
-    # 4. Blind bore depth & closed top cap (catches wrong depth or through-hole)
-    z_bore_floor_clear = round(spec.top_cap_thickness_mm + min(0.4, spec.bore_depth_mm * 0.15), 6)
+    # 4. Blind bore depth & closed top cap (catches shallow bore or through-hole)
+    meas_depth = measured["bore_depth_mm"]
     z_cap_mid = round(spec.top_cap_thickness_mm * 0.5, 6)
-    floor_hit, cap_hit = _points_inside_stl(
-        path,
-        [(0.0, 0.0, z_bore_floor_clear), (0.0, 0.0, z_cap_mid)],
-        force_stdlib=force_stdlib_mesh,
+    cap_solid = _points_inside_stl(
+        path, [(0.0, 0.0, z_cap_mid)], force_stdlib=force_stdlib_mesh
+    )[0]
+    depth_ok = (
+        cap_solid
+        and (meas_depth is not None)
+        and abs(meas_depth - spec.bore_depth_mm) <= feat_tol
     )
-    depth_ok = (not floor_hit) and cap_hit
     feature_checks.append(
         FeatureCheckResult(
             name="bore_depth_stop",
             passed=depth_ok,
-            expected=f"blind bore depth {spec.bore_depth_mm:.2f} mm with {spec.top_cap_thickness_mm:.2f} mm closed top cap",
-            actual=f"bore_reaches_floor={not floor_hit}, top_cap_solid={cap_hit}",
+            expected=(
+                f"blind bore depth {spec.bore_depth_mm:.2f} mm ± {feat_tol:.2f} mm "
+                f"with solid {spec.top_cap_thickness_mm:.2f} mm top cap"
+            ),
+            actual=(
+                f"measured_depth={meas_depth:.3f} mm, top_cap_solid={cap_solid}"
+                if meas_depth is not None
+                else f"no bore depth detected, top_cap_solid={cap_solid}"
+            ),
         )
     )
 
