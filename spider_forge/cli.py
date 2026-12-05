@@ -458,7 +458,11 @@ def _cmd_intake_photo(args: argparse.Namespace) -> int:
         payload["build_manifest"] = manifest.model_dump()
 
     print(json.dumps(payload, indent=2))
-    return 0 if decision.outcome == "TEMPLATE_MATCH" else 2
+    if decision.outcome != "TEMPLATE_MATCH":
+        return 2
+    if payload["build_manifest"] is not None and not payload["build_manifest"]["all_gates_passed"]:
+        return 1
+    return 0
 
 
 def _cmd_record_trial(args: argparse.Namespace) -> int:

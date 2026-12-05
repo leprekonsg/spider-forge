@@ -222,6 +222,64 @@ def test_knob_gate_catches_undersized_and_adjacent_coupon_bore_errors(
     assert any("feature:d_flat_present" in r for r in report.failure_reasons)
 
 
+def test_knob_gate_catches_barred_mouth_blocking_insertion(tmp_path: Path):
+    """A 1 mm-wide, 0.5 mm-thick bar across the bore mouth MUST fail `feature:bore_insertion_path_clear`."""
+    from build123d import Align, Box, Cylinder, Location, export_stl
+
+    spec = KnobGeometrySpec(
+        label="full_knob",
+        role="full_part",
+        outer_diameter_mm=22.0,
+        total_height_mm=16.0,
+        bore_diameter_mm=6.25,
+        bore_flat_thickness_mm=4.75,
+        bore_depth_mm=12.9,
+        top_cap_thickness_mm=3.1,
+    )
+    outer = Cylinder(
+        radius=spec.outer_diameter_mm / 2.0,
+        height=spec.total_height_mm,
+        align=(Align.CENTER, Align.CENTER, Align.MIN),
+    )
+    cyl_cut = Location((0.0, 0.0, spec.top_cap_thickness_mm)) * Cylinder(
+        radius=spec.bore_radius_mm,
+        height=spec.bore_depth_mm + 0.5,
+        align=(Align.CENTER, Align.CENTER, Align.MIN),
+    )
+    chord_keep = Location(
+        (spec.flat_x_mm, -spec.bore_radius_mm - 1.0, spec.top_cap_thickness_mm - 0.5)
+    ) * Box(
+        spec.bore_diameter_mm + 2.0,
+        spec.bore_diameter_mm + 2.0,
+        spec.bore_depth_mm + 2.0,
+        align=(Align.MIN, Align.MIN, Align.MIN),
+    )
+    knob = outer - (cyl_cut - chord_keep)
+
+    # Add a 1.0 mm-wide, 0.5 mm-thick bar directly across the mouth of the bore (Z in [15.5, 16.0])
+    mouth_bar = Location((0.0, 0.0, spec.total_height_mm - 0.5)) * Box(
+        spec.bore_diameter_mm + 2.0,
+        1.0,
+        0.5,
+        align=(Align.CENTER, Align.CENTER, Align.MIN),
+    )
+    blocked_knob = knob + mouth_bar
+
+    stl_path = tmp_path / "barred_mouth_knob.stl"
+    export_stl(blocked_knob, str(stl_path))
+
+    report = evaluate_knob_artifact(
+        spec=spec,
+        stl_path=stl_path,
+        profile=PROFILE,
+        policy=POLICY,
+    )
+    assert report.mesh_check.is_watertight is True
+    assert report.mesh_check.bbox_within_tolerance is True
+    assert report.passed is False
+    assert any("feature:bore_insertion_path_clear" in r for r in report.failure_reasons)
+
+
 def test_cli_knob_coupon_to_unified_promote_coupon_loop(tmp_path: Path, capsys):
     db_path = tmp_path / "forge.db"
     rc_build = cli_main(

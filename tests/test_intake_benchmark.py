@@ -434,3 +434,41 @@ def test_intake_photo_preserves_provenance_without_explicit_db_and_rejects_bundl
         assert by_pred["insertion_depth_mm"] == (28.0, "USER_MEASUREMENT")
     finally:
         conn.close()
+
+
+def test_intake_photo_returns_exit_1_when_requested_build_fails_gates(
+    tmp_path: Path, monkeypatch, capsys
+):
+    """If --build-out-dir produces a BLOCKED manifest (all_gates_passed=False), exit code MUST be 1."""
+    import spider_forge.cli as cli_mod
+
+    monkeypatch.setenv("OFFLINE_REPLAY", "1")
+    real_builder = cli_mod.build_cradle_shim_bundle
+
+    def _failing_gate_builder(*args, **kwargs):
+        manifest = real_builder(*args, **kwargs)
+        manifest.artifacts[0].gate_report.passed = False
+        manifest.artifacts[0].gate_report.failure_reasons = ["mesh:not_watertight"]
+        manifest.all_gates_passed = False
+        manifest.fit_readiness = "BLOCKED"
+        manifest.next_step = "Blocked by failing CAD gate."
+        return manifest
+
+    monkeypatch.setattr(cli_mod, "build_cradle_shim_bundle", _failing_gate_builder)
+
+    single_photo = REPO_ROOT / "benchmarks" / "sample_photo_replay.json"
+    out_dir = tmp_path / "blocked_build"
+    rc = cli_main(
+        [
+            "intake-photo",
+            "--replay", str(single_photo),
+            "--answer", "device_thickness_mm=11.4",
+            "--answer", "insertion_depth_mm=28.0",
+            "--build-out-dir", str(out_dir),
+        ]
+    )
+    assert rc == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["route_decision"]["outcome"] == "TEMPLATE_MATCH"
+    assert payload["build_manifest"]["all_gates_passed"] is False
+    assert payload["build_manifest"]["fit_readiness"] == "BLOCKED"

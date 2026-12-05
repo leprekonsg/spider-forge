@@ -491,6 +491,98 @@ def _measure_knob_inner_bore_geometry(
     }
 
 
+def _ray_z_hit_triangle(
+    px: float,
+    py: float,
+    v0: tuple[float, float, float],
+    v1: tuple[float, float, float],
+    v2: tuple[float, float, float],
+) -> float | None:
+    """Return Z intersection of vertical line (px, py, z) with triangle, or None."""
+    x0, y0, z0 = v0
+    x1, y1, z1 = v1
+    x2, y2, z2 = v2
+    denom = (y1 - y2) * (x0 - x2) + (x2 - x1) * (y0 - y2)
+    if abs(denom) < 1e-12:
+        return None
+    a = ((y1 - y2) * (px - x2) + (x2 - x1) * (py - y2)) / denom
+    b = ((y2 - y0) * (px - x2) + (x0 - x2) * (py - y2)) / denom
+    c = 1.0 - a - b
+    if a < 0.0 or b < 0.0 or c < 0.0:
+        return None
+    return a * z0 + b * z1 + c * z2
+
+
+def _check_knob_insertion_path_clear(
+    stl_path: Path,
+    spec: KnobGeometrySpec,
+    feat_tol: float,
+) -> tuple[bool, float | None, tuple[float, float] | None]:
+    """Verify the entire D-bore cross-section is unobstructed from mouth (Z=H) to bore floor.
+
+    Casts downward vertical rays across a dense 0.4 mm grid strictly inside the
+    D-bore profile (`r <= R_bore - margin` and `x <= flat_x - margin`). Every ray
+    entering from above the mouth must pass unobstructed all the way to the bore
+    floor (`z <= top_cap_thickness_mm + feat_tol`) and hit the solid floor
+    (`z >= top_cap_thickness_mm - feat_tol`).
+    """
+    margin = max(0.15, feat_tol * 1.5)
+    r_inner = spec.bore_radius_mm - margin
+    x_max = spec.flat_x_mm - margin
+    if r_inner <= 0.0 or x_max <= -r_inner:
+        return False, None, None
+
+    step = 0.4
+    samples: list[tuple[float, float]] = [(0.0, 0.0)]
+    nx = int((2.0 * r_inner) / step) + 1
+    for ix in range(nx + 1):
+        px = -r_inner + ix * step
+        if px > x_max:
+            continue
+        for iy in range(nx + 1):
+            py = -r_inner + iy * step
+            if px * px + py * py <= r_inner * r_inner:
+                # Tiny irrational offset avoids exact shared-edge degeneracies
+                samples.append((px + 1.37e-4, py + 2.71e-4))
+
+    triangles = list(_iter_stl_triangles(stl_path))
+    # Precompute 2D XY bounding boxes of triangles for fast rejection
+    tri_boxes = [
+        (
+            min(v0[0], v1[0], v2[0]),
+            max(v0[0], v1[0], v2[0]),
+            min(v0[1], v1[1], v2[1]),
+            max(v0[1], v1[1], v2[1]),
+            v0,
+            v1,
+            v2,
+        )
+        for v0, v1, v2 in triangles
+    ]
+
+    worst_z = spec.top_cap_thickness_mm
+    worst_pt: tuple[float, float] | None = None
+    max_allowed_floor_z = spec.top_cap_thickness_mm + feat_tol
+    min_allowed_floor_z = spec.top_cap_thickness_mm - feat_tol
+
+    for px, py in samples:
+        highest_z: float | None = None
+        for xmin, xmax, ymin, ymax, v0, v1, v2 in tri_boxes:
+            if px < xmin or px > xmax or py < ymin or py > ymax:
+                continue
+            z_hit = _ray_z_hit_triangle(px, py, v0, v1, v2)
+            if z_hit is not None and (highest_z is None or z_hit > highest_z):
+                highest_z = z_hit
+        if highest_z is None or highest_z > max_allowed_floor_z or highest_z < min_allowed_floor_z:
+            if highest_z is None:
+                return False, None, (round(px, 3), round(py, 3))
+            if highest_z > worst_z or worst_pt is None:
+                worst_z = round(highest_z, 4)
+                worst_pt = (round(px, 3), round(py, 3))
+
+    return (worst_pt is None), worst_z, worst_pt
+
+
 def evaluate_knob_artifact(
     *,
     spec: KnobGeometrySpec,
@@ -610,6 +702,28 @@ def evaluate_knob_artifact(
                 f"measured_depth={meas_depth:.3f} mm, top_cap_solid={cap_solid}"
                 if meas_depth is not None
                 else f"no bore depth detected, top_cap_solid={cap_solid}"
+            ),
+        )
+    )
+
+    # 5. Full mouth-to-floor D-shaft insertion path clearance (catches bars/lips blocking mouth or bore)
+    path_clear, hit_z, hit_xy = _check_knob_insertion_path_clear(path, spec, feat_tol)
+    feature_checks.append(
+        FeatureCheckResult(
+            name="bore_insertion_path_clear",
+            passed=path_clear,
+            expected=(
+                f"unobstructed D-bore insertion path from mouth Z={spec.total_height_mm:.2f} mm "
+                f"down to floor Z={spec.top_cap_thickness_mm:.2f} mm ± {feat_tol:.2f} mm"
+            ),
+            actual=(
+                f"clear_to_floor_z={hit_z:.3f} mm"
+                if path_clear and hit_z is not None
+                else (
+                    f"obstructed at xy={hit_xy}, z={hit_z:.3f} mm"
+                    if hit_z is not None
+                    else f"no bore floor hit at xy={hit_xy}"
+                )
             ),
         )
     )
