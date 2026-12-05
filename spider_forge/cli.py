@@ -17,7 +17,11 @@ from spider_forge.benchmark import (
     save_predictions,
     score_benchmark_suite,
 )
-from spider_forge.config import default_printer_profile, load_contract
+from spider_forge.config import (
+    default_printer_profile,
+    load_contract,
+    maybe_load_local_env,
+)
 from spider_forge.db import (
     connect,
     get_part_build,
@@ -693,8 +697,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_intake.add_argument("--image", default=None, help="Path to part photo (live mode)")
     p_intake.add_argument("--replay", default=None, help="Path to recorded PhotoIntakeExtract JSON")
-    p_intake.add_argument("--model", default="gemini-4-hydrogen")
-    p_intake.add_argument("--thinking-level", default="low")
+    p_intake.add_argument("--model", default=None, help="Gemini model override (default: MODEL_EXTRACT or gemini-4-hydrogen)")
+    p_intake.add_argument("--thinking-level", default=None, help="Thinking level override (default: THINKING_EXTRACT or low)")
     p_intake.add_argument(
         "--answer",
         action="append",
@@ -822,8 +826,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_batch.add_argument("--photo-root", default="benchmarks")
     p_batch.add_argument("--out", required=True)
     p_batch.add_argument("--replay", default=None)
-    p_batch.add_argument("--model", default="gemini-4-hydrogen")
-    p_batch.add_argument("--thinking-level", default="low")
+    p_batch.add_argument("--model", default=None, help="Gemini model override (default: MODEL_EXTRACT or gemini-4-hydrogen)")
+    p_batch.add_argument("--thinking-level", default=None, help="Thinking level override (default: THINKING_EXTRACT or low)")
     p_batch.add_argument("--score", action="store_true")
     p_batch.add_argument("--fail-on-unsupported", action="store_true")
     p_batch.set_defaults(func=_cmd_batch_intake)
@@ -838,6 +842,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    maybe_load_local_env()
     parser = build_parser()
     args = parser.parse_args(argv)
     return int(args.func(args))

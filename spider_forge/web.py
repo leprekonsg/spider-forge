@@ -21,7 +21,16 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field, ValidationError
 
-from spider_forge.config import REPO_ROOT, default_printer_profile, load_contract
+from spider_forge.config import (
+    REPO_ROOT,
+    default_printer_profile,
+    extract_model,
+    gemini_api_key,
+    load_contract,
+    maybe_load_local_env,
+    offline_replay,
+    thinking_extract,
+)
 from spider_forge.db import (
     connect,
     get_part_build,
@@ -209,6 +218,7 @@ def _serialize_build_for_ui(manifest: BuildManifest, base_dir: Path) -> dict:
 
 def create_app(data_dir: str | Path | None = None) -> FastAPI:
     """Create an isolated local FastAPI workbench instance rooted at `data_dir`."""
+    maybe_load_local_env()
     resolved_dir = Path(
         data_dir
         or os.environ.get("SPIDER_FORGE_DATA_DIR")
@@ -258,6 +268,16 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
         data = p.model_dump(mode="json")
         data["effective_min_wall_mm"] = round(p.effective_min_wall_mm, 6)
         return data
+
+    @app.get("/api/health")
+    def api_health():
+        return {
+            "ok": True,
+            "live_intake_configured": bool(gemini_api_key()) and not offline_replay(),
+            "offline_replay": offline_replay(),
+            "extract_model": extract_model(),
+            "thinking_level": thinking_extract(),
+        }
 
     @app.get("/api/state")
     def get_state():

@@ -17,13 +17,28 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from spider_forge.config import (
+    extract_model,
+    gemini_api_key,
+    offline_replay,
+    thinking_extract,
+)
 from spider_forge.router import route_request
 from spider_forge.schemas import PartRequest, RouteDecision
+
+REQUEST_TIMEOUT_S = 60.0
+_API_KEY_RE = re.compile(r"AIza[0-9A-Za-z_-]{10,}")
+
+
+def _redact_secrets(text: str) -> str:
+    """Ensure API keys never leak into error messages or HTTP responses."""
+    return _API_KEY_RE.sub("[redacted]", text)[:400]
 
 IntakeSourceKind = Literal["ruler_photo", "caliper_photo", "listing_screenshot", "replay"]
 
@@ -301,8 +316,8 @@ def extract_from_photo_bytes(
     mime_type: str,
     *,
     prompt: str = "Extract visible ruler-backed part dimensions and list obscured mating features.",
-    model: str = "gemini-4-hydrogen",
-    thinking_level: str = "low",
+    model: str | None = None,
+    thinking_level: str | None = None,
     max_image_bytes: int = MAX_PHOTO_UPLOAD_BYTES,
 ) -> PhotoIntakeExtract:
     """Read an in-memory image via Gemini 4 Interactions API (`google-genai`).
@@ -312,10 +327,13 @@ def extract_from_photo_bytes(
     """
     norm_mime = validate_photo_bytes(data, mime_type, max_image_bytes=max_image_bytes)
 
-    if os.environ.get("OFFLINE_REPLAY") == "1":
+    if offline_replay():
         raise RuntimeError(
             "OFFLINE_REPLAY=1 is set; supply a replay extract instead of calling live Gemini intake."
         )
+
+    resolved_model = (model or "").strip() or extract_model()
+    resolved_thinking = (thinking_level or "").strip().lower() or thinking_extract()
 
     b64 = base64.b64encode(data).decode("ascii")
 
@@ -327,37 +345,56 @@ def extract_from_photo_bytes(
             "(install via requirements.in + hash-locked requirements.txt)."
         ) from exc
 
-    api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+    api_key = gemini_api_key()
     if not api_key:
         raise RuntimeError(
             "Live photo intake requires GEMINI_API_KEY (or use the built-in offline replay fixture)."
         )
     client = genai.Client(api_key=api_key)
 
-    interaction = client.interactions.create(
-        model=model,
-        system_instruction=INTAKE_SYSTEM_INSTRUCTION,
-        input=[
-            {"type": "text", "text": prompt},
-            {"type": "image", "mime_type": norm_mime, "data": b64},
-        ],
-        store=True,
-        generation_config={"thinking_level": thinking_level.lower()},
-        response_format={
-            "type": "text",
-            "mime_type": "application/json",
-            "schema": PhotoIntakeExtract.model_json_schema(),
-        },
-    )
-    return PhotoIntakeExtract.model_validate_json(interaction.output_text)
+    try:
+        interaction = client.interactions.create(
+            model=resolved_model,
+            system_instruction=INTAKE_SYSTEM_INSTRUCTION,
+            input=[
+                {"type": "text", "text": prompt},
+                {"type": "image", "mime_type": norm_mime, "data": b64},
+            ],
+            store=True,
+            generation_config={"thinking_level": resolved_thinking},
+            response_format={
+                "type": "text",
+                "mime_type": "application/json",
+                "schema": PhotoIntakeExtract.model_json_schema(),
+            },
+            timeout=REQUEST_TIMEOUT_S,
+        )
+    except Exception as exc:  # noqa: BLE001 - redact secrets before surfacing
+        status = getattr(exc, "status_code", None)
+        if status is None:
+            status = getattr(exc, "code", None)
+        if status == 429:
+            raise RuntimeError("Gemini intake rate-limited (HTTP 429). Try again shortly.") from None
+        if isinstance(exc, TimeoutError) or any("Timeout" in c.__name__ for c in type(exc).__mro__):
+            raise RuntimeError(f"Gemini intake timed out after {int(REQUEST_TIMEOUT_S)}s.") from None
+        detail = _redact_secrets(f"{type(exc).__name__}: {exc}")
+        raise RuntimeError(f"Gemini intake failed ({detail}).") from None
+
+    status = getattr(interaction, "status", None)
+    if status not in (None, "completed"):
+        raise RuntimeError(f"Gemini intake returned non-completed status={status!r}.")
+    output_text = getattr(interaction, "output_text", None)
+    if not isinstance(output_text, str) or not output_text.strip():
+        raise RuntimeError("Gemini intake returned empty output.")
+    return PhotoIntakeExtract.model_validate_json(output_text)
 
 
 def extract_from_photo(
     image_path: str | Path,
     *,
     prompt: str = "Extract visible ruler-backed part dimensions and list obscured mating features.",
-    model: str = "gemini-4-hydrogen",
-    thinking_level: str = "low",
+    model: str | None = None,
+    thinking_level: str | None = None,
     replay_path: str | Path | None = None,
     max_image_bytes: int = MAX_PHOTO_UPLOAD_BYTES,
 ) -> PhotoIntakeExtract:
@@ -367,13 +404,11 @@ def extract_from_photo(
     a 5 MB image cap, lowercase `thinking_level`, and strict Pydantic validation
     on `interaction.output_text`.
     """
-    if replay_path is not None and (
-        os.environ.get("OFFLINE_REPLAY") == "1" or not os.environ.get("GEMINI_API_KEY")
-    ):
+    if replay_path is not None and (offline_replay() or not gemini_api_key()):
         raw = json.loads(Path(replay_path).read_text(encoding="utf-8"))
         return PhotoIntakeExtract.model_validate(raw)
 
-    if os.environ.get("OFFLINE_REPLAY") == "1":
+    if offline_replay():
         raise RuntimeError(
             "OFFLINE_REPLAY=1 is set, but no replay_path was provided for extract_from_photo()."
         )

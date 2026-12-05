@@ -204,8 +204,8 @@ def run_batch_intake(
     cases: list[IntakeBenchmarkCase],
     *,
     photo_root: str | Path,
-    model: str = "gemini-4-hydrogen",
-    thinking_level: str = "low",
+    model: str | None = None,
+    thinking_level: str | None = None,
     replay_predictions: dict[str, dict[str, PhotoIntakeExtract]] | None = None,
 ) -> dict[str, dict[str, PhotoIntakeExtract]]:
     """Run photo intake across all paired cases (live Gemini or offline replay) to create a replay bank."""
