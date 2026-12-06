@@ -179,7 +179,68 @@ def test_api_intake_pre_gate_blocks_out_of_scope_and_merges_hardware_query(
     assert d_hw["merged_measurements"]["device_thickness_mm"] == 11.4
     # Missing insertion_depth_mm WAS filled from MANUFACTURER_SPEC
     assert d_hw["merged_measurements"]["insertion_depth_mm"] == 28.0
-    assert d_hw["accepted_from_spec"]["insertion_depth_mm"] == 28.0
+    assert d_hw["accepted_from_spec"] == {"insertion_depth_mm": 28.0}
+    assert "device_thickness_mm" not in d_hw["accepted_from_spec"]
+    assert len(d_hw["spec_lookup"]["accepted_specs"]) == 2
+
+    # Stateless mode also excludes overridden user/photo measurements from accepted_from_spec
+    r_hw_stateless = client.post(
+        "/api/intake",
+        json={
+            "use_sample_replay": True,
+            "hardware_query": "iPhone 15 Pro + Desk Cradle",
+            "followup_answers": {"device_thickness_mm": 11.4},
+        },
+    )
+    assert r_hw_stateless.status_code == 200
+    d_hw_sl = r_hw_stateless.json()
+    assert d_hw_sl["merged_measurements"]["device_thickness_mm"] == 11.4
+    assert d_hw_sl["accepted_from_spec"] == {"insertion_depth_mm": 28.0}
+    assert "device_thickness_mm" not in d_hw_sl["accepted_from_spec"]
+
+    # 3. Unknown session_id with run_pre_gate=True returns 404 BEFORE invoking run_photo_pre_gate
+    pre_gate_calls = {"count": 0}
+
+    def spy_pre_gate_block(*args, **kwargs):
+        pre_gate_calls["count"] += 1
+        return fake_pre_gate_block(*args, **kwargs)
+
+    monkeypatch.setattr(sf_web, "run_photo_pre_gate", spy_pre_gate_block)
+    r_unknown = client.post(
+        "/api/intake",
+        json={
+            "session_id": "ses_missing0000",
+            "description": "gear tooth wheel",
+            "image_base64": base64.b64encode(PNG_1X1).decode("ascii"),
+            "image_mime_type": "image/png",
+            "run_pre_gate": True,
+        },
+    )
+    assert r_unknown.status_code == 404
+    assert pre_gate_calls["count"] == 0
+
+    # 4. Active Turn 1 session + pre-gate OUT_OF_SCOPE block preserves existing turn_count=1
+    r_t1 = client.post("/api/intake", json={"use_sample_replay": True, "start_session": True})
+    assert r_t1.status_code == 200
+    ses_id = r_t1.json()["session_id"]
+    assert r_t1.json()["turn_count"] == 1
+
+    r_blocked_turn = client.post(
+        "/api/intake",
+        json={
+            "session_id": ses_id,
+            "description": "gear tooth wheel",
+            "image_base64": base64.b64encode(PNG_1X1).decode("ascii"),
+            "image_mime_type": "image/png",
+            "run_pre_gate": True,
+        },
+    )
+    assert r_blocked_turn.status_code == 200
+    d_bt = r_blocked_turn.json()
+    assert d_bt["route_decision"]["outcome"] == "OUT_OF_SCOPE"
+    assert d_bt["session_id"] == ses_id
+    assert d_bt["turn_count"] == 1
+    assert pre_gate_calls["count"] == 1
 
 
 def test_api_spec_lookup_records_manufacturer_spec_evidence(tmp_path: Path, monkeypatch):
@@ -458,3 +519,420 @@ def test_cli_intake_session_and_lookup_spec(tmp_path: Path, monkeypatch, capsys)
     spec_out = json.loads(capsys.readouterr().out)
     assert spec_out["accepted_specs"][0]["value_mm"] == 8.25
     assert "device_thickness_mm" in spec_out["evidence_by_key"]
+
+
+def test_browser_streaming_judge_stale_guard_error_state_and_session_turn_count(tmp_path: Path):
+    """Headless-Chrome regression for P2 SSE stale-stream guards, stream errors, and pre-gate turn count."""
+    import os
+    import shutil
+    import socket
+    import subprocess
+    import textwrap
+    import threading
+    import time
+
+    import pytest
+    import uvicorn
+
+    chrome_candidates = [
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        shutil.which("google-chrome") or "",
+        shutil.which("chromium") or "",
+        shutil.which("chromium-browser") or "",
+    ]
+    chrome_bin = next((p for p in chrome_candidates if p and Path(p).is_file()), None)
+    if chrome_bin is None or not shutil.which("node"):
+        pytest.skip("Headless Chrome or Node not available.")
+
+    def _free_port() -> int:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            return int(s.getsockname()[1])
+
+    data_dir = tmp_path / "wb_browser"
+    app = create_app(data_dir=data_dir)
+    tc = TestClient(app)
+    r_build = tc.post(
+        "/api/build/shim",
+        json={
+            "usable_opening_mm": 17.0,
+            "opening_u_mm": 0.5,
+            "device_thickness_mm": 11.4,
+            "device_u_mm": 0.3,
+            "slot_width_mm": 78.0,
+            "slot_width_u_mm": 0.5,
+            "insertion_depth_mm": 28.0,
+            "insertion_depth_u_mm": 0.5,
+            "coupons_only": True,
+        },
+    )
+    assert r_build.status_code == 200
+    build_json = r_build.json()
+    build_id = build_json["build_id"]
+
+    port = _free_port()
+    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")
+    server = uvicorn.Server(config)
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+
+    node_script = textwrap.dedent(
+        r"""
+        const { spawn } = require("child_process");
+        const fs = require("fs");
+        const os = require("os");
+        const path = require("path");
+
+        const chromeBin = process.env.CHROME_BIN;
+        const baseUrl = process.env.WORKBENCH_URL;
+        const debugPort = Number(process.env.CDP_PORT);
+
+        function assert(cond, msg) {
+          if (!cond) throw new Error("ASSERTION FAILED: " + msg);
+        }
+
+        async function waitForDebuggerUrl(p, timeoutMs = 10000) {
+          const start = Date.now();
+          while (Date.now() - start < timeoutMs) {
+            try {
+              const res = await fetch(`http://127.0.0.1:${p}/json/list`);
+              if (res.ok) {
+                const pages = await res.json();
+                const page = pages.find((pg) => pg.type === "page" && pg.webSocketDebuggerUrl);
+                if (page) return page.webSocketDebuggerUrl;
+              }
+            } catch (_) {}
+            await new Promise((r) => setTimeout(r, 80));
+          }
+          throw new Error("Timed out waiting for Chrome CDP endpoint");
+        }
+
+        class CDP {
+          constructor(wsUrl) {
+            this.ws = new WebSocket(wsUrl);
+            this.nextId = 1;
+            this.pending = new Map();
+            this.ready = new Promise((resolve, reject) => {
+              this.ws.addEventListener("open", resolve, { once: true });
+              this.ws.addEventListener("error", reject, { once: true });
+            });
+            this.ws.addEventListener("message", (ev) => {
+              const msg = JSON.parse(String(ev.data));
+              if (msg.id && this.pending.has(msg.id)) {
+                const { resolve, reject } = this.pending.get(msg.id);
+                this.pending.delete(msg.id);
+                if (msg.error) reject(new Error(msg.error.message || JSON.stringify(msg.error)));
+                else resolve(msg.result);
+              }
+            });
+          }
+          async send(method, params = {}) {
+            await this.ready;
+            const id = this.nextId++;
+            return new Promise((resolve, reject) => {
+              this.pending.set(id, { resolve, reject });
+              this.ws.send(JSON.stringify({ id, method, params }));
+            });
+          }
+          async evalAsync(expr) {
+            const res = await this.send("Runtime.evaluate", {
+              expression: expr,
+              awaitPromise: true,
+              returnByValue: true,
+            });
+            if (res.exceptionDetails) {
+              throw new Error(res.exceptionDetails.text || JSON.stringify(res.exceptionDetails));
+            }
+            return res.result ? res.result.value : undefined;
+          }
+          close() { try { this.ws.close(); } catch (_) {} }
+        }
+
+        async function main() {
+          const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), "sf-p1-"));
+          const chrome = spawn(
+            chromeBin,
+            [
+              "--headless=new",
+              "--disable-gpu",
+              "--no-first-run",
+              "--no-default-browser-check",
+              `--remote-debugging-port=${debugPort}`,
+              `--user-data-dir=${profileDir}`,
+              "--window-size=1440,1024",
+              "about:blank",
+            ],
+            { stdio: "ignore" }
+          );
+          let cdp;
+          try {
+            const wsUrl = await waitForDebuggerUrl(debugPort);
+            cdp = new CDP(wsUrl);
+            await cdp.send("Page.enable");
+            await cdp.send("Runtime.enable");
+            await cdp.send("Page.navigate", { url: baseUrl });
+            await new Promise((r) => setTimeout(r, 700));
+
+            const out = await cdp.evalAsync(`(async () => {
+              const origFetch = window.fetch.bind(window);
+              const enc = new TextEncoder();
+              const controllers = [];
+              let callIdx = 0;
+
+              window.fetch = async (url, opts = {}) => {
+                if (typeof url === "string" && url.includes("/judge/stream")) {
+                  callIdx += 1;
+                  const idx = callIdx;
+                  const body = new ReadableStream({
+                    start(controller) {
+                      controllers.push({ idx, controller, body: JSON.parse(opts.body) });
+                    },
+                  });
+                  return new Response(body, {
+                    status: 200,
+                    headers: { "Content-Type": "text/event-stream" },
+                  });
+                }
+                return origFetch(url, opts);
+              };
+
+              const pushEv = (c, obj) => {
+                c.controller.enqueue(enc.encode("data: " + JSON.stringify(obj) + "\\n\\n"));
+              };
+
+              const b0 = state.activeBuild;
+              const art0 = b0.artifacts[0];
+              const art1 = b0.artifacts[1];
+
+              // Repro A: Start Stream #1 on art0, switch to art1 on SAME build, start Stream #2
+              const p1 = runVirtualJudgeForActiveArtifact();
+              await new Promise((r) => setTimeout(r, 40));
+              const c1 = controllers[0];
+
+              // Switch to art1 on same build
+              await loadArtifactPreview(state.activeBuild, art1);
+              const p2 = runVirtualJudgeForActiveArtifact();
+              await new Promise((r) => setTimeout(r, 40));
+              const c2 = controllers[1];
+
+              // Stream #2 emits plate_ready + thought_delta
+              pushEv(c2, {
+                event: "plate_ready",
+                build_id: b0.build_id,
+                artifact_label: art1.label,
+                render_plate_url: "/static/style.css",
+                assembly_report: { passed: true, summary: "Stream 2 assembly OK" },
+              });
+              pushEv(c2, { event: "thought_delta", text: "Stream 2 live thought" });
+              await new Promise((r) => setTimeout(r, 40));
+
+              // Now stale Stream #1 finishes with completed!
+              const updatedBuild1 = JSON.parse(JSON.stringify(b0));
+              updatedBuild1.artifacts[0].gate_report.visual_critique = {
+                advisory_only: true,
+                model: "test_judge_1",
+                verdict: "PASS",
+                assembly_passed: true,
+                summary: "Art0 done",
+                rubric: {},
+                flags: [],
+                cannot_verify_without_printer: [],
+              };
+              pushEv(c1, {
+                event: "completed",
+                offline_used: true,
+                build: updatedBuild1,
+                artifact_label: art0.label,
+                critique: updatedBuild1.artifacts[0].gate_report.visual_critique,
+              });
+              c1.controller.close();
+              await p1;
+              await new Promise((r) => setTimeout(r, 40));
+
+              // Stream #2's live plate & log MUST still be intact (not wiped by Stream #1)
+              const afterStale1Complete = {
+                hasLiveLog: Boolean(document.querySelector("#virtual-judge-body .judge-live-log")),
+                liveLogText: (document.querySelector("#virtual-judge-body .judge-live-log") || {}).textContent || "",
+                btnDisabled: document.getElementById("btn-run-judge").disabled,
+                bannerText: document.getElementById("status-banner").textContent,
+              };
+
+              // Now complete Stream #2
+              const updatedBuild2 = JSON.parse(JSON.stringify(b0));
+              updatedBuild2.artifacts[1].gate_report.visual_critique = {
+                advisory_only: true,
+                model: "test_judge_2",
+                verdict: "WARN",
+                assembly_passed: true,
+                summary: "Art1 warn",
+                rubric: {},
+                flags: [],
+                cannot_verify_without_printer: [],
+              };
+              pushEv(c2, {
+                event: "completed",
+                offline_used: true,
+                build: updatedBuild2,
+                artifact_label: art1.label,
+                critique: updatedBuild2.artifacts[1].gate_report.visual_critique,
+              });
+              c2.controller.close();
+              await p2;
+              await new Promise((r) => setTimeout(r, 40));
+
+              const afterStream2Complete = {
+                bodyText: document.getElementById("virtual-judge-body").textContent,
+                bannerText: document.getElementById("status-banner").textContent,
+                art0CritiquePreserved: Boolean(state.activeBuild.artifacts[0].gate_report.visual_critique),
+                art1CritiquePreserved: Boolean(state.activeBuild.artifacts[1].gate_report.visual_critique),
+              };
+
+              // Repro B: Switch away & back, start Stream #2b, stale Stream #1b errors -> Stream #2b untouched
+              const p1b = runVirtualJudgeForActiveArtifact();
+              await new Promise((r) => setTimeout(r, 40));
+              const c1b = controllers[controllers.length - 1];
+              await loadArtifactPreview(state.activeBuild, art0);
+              await loadArtifactPreview(state.activeBuild, art1);
+              const p2b = runVirtualJudgeForActiveArtifact();
+              await new Promise((r) => setTimeout(r, 40));
+              const c2b = controllers[controllers.length - 1];
+              pushEv(c2b, { event: "thought_delta", text: "Stream 2b active log" });
+              await new Promise((r) => setTimeout(r, 40));
+              // Stale Stream #1b now emits an error event
+              pushEv(c1b, { event: "error", detail: "Stale stream 1b error should be ignored" });
+              c1b.controller.close();
+              await p1b;
+              await new Promise((r) => setTimeout(r, 40));
+              const afterStale1bError = {
+                liveLogText: (document.querySelector("#virtual-judge-body .judge-live-log") || {}).textContent || "",
+                hasErrBadge: Boolean(document.querySelector("#virtual-judge-body .badge.err")),
+                btnDisabled: document.getElementById("btn-run-judge").disabled,
+                bannerText: document.getElementById("status-banner").textContent,
+              };
+              // Finish Stream #2b cleanly
+              pushEv(c2b, {
+                event: "completed",
+                offline_used: true,
+                build: updatedBuild2,
+                artifact_label: art1.label,
+                critique: updatedBuild2.artifacts[1].gate_report.visual_critique,
+              });
+              c2b.controller.close();
+              await p2b;
+              await new Promise((r) => setTimeout(r, 40));
+
+              // Repro C: Active stream SSE error updates header badge to FAILED + logs [error]
+              const p3 = runVirtualJudgeForActiveArtifact();
+              await new Promise((r) => setTimeout(r, 40));
+              const c3 = controllers[controllers.length - 1];
+              pushEv(c3, { event: "error", detail: "Simulated upstream 429 rate limit" });
+              c3.controller.close();
+              await p3;
+              await new Promise((r) => setTimeout(r, 40));
+
+              const afterStream3Error = {
+                bodyText: document.getElementById("virtual-judge-body").textContent,
+                hasErrBadge: Boolean(document.querySelector("#virtual-judge-body .badge.err")),
+                btnDisabled: document.getElementById("btn-run-judge").disabled,
+                bannerText: document.getElementById("status-banner").textContent,
+              };
+
+              // Repro D: Pre-gate blocked response does not inflate Turn 1 -> Turn 2
+              document.getElementById("mode-intake").click();
+              renderIntakeResult({
+                session_id: "ses_test123456",
+                turn_count: 1,
+                route_decision: { outcome: "MISSING_EVIDENCE", template_name: "cradle_shim", reason: "Need more dims" },
+              });
+              renderIntakeResult({
+                session_id: "ses_test123456",
+                turn_count: 0,
+                route_decision: { outcome: "OUT_OF_SCOPE", reason: "Pre-gate blocked" },
+                pre_gate: { warnings: ["No scale detected"] },
+              });
+              const sessionBadgeAfterBlock = document.getElementById("intake-session-badge").textContent;
+              const intakeResultAfterBlock = document.getElementById("intake-result").textContent;
+
+              window.fetch = origFetch;
+              return {
+                afterStale1Complete,
+                afterStream2Complete,
+                afterStale1bError,
+                afterStream3Error,
+                sessionBadgeAfterBlock,
+                intakeResultAfterBlock,
+              };
+            })()`);
+
+            assert(
+              out.afterStale1Complete.hasLiveLog &&
+                out.afterStale1Complete.liveLogText.includes("Stream 2 live thought") &&
+                out.afterStale1Complete.btnDisabled === true &&
+                !out.afterStale1Complete.bannerText.includes("coupon_nominal"),
+              "Stale Stream #1 clobbered active Stream #2: " + JSON.stringify(out.afterStale1Complete)
+            );
+            assert(
+              out.afterStream2Complete.bodyText.includes("VIRTUAL JUDGE: WARN") &&
+                out.afterStream2Complete.art0CritiquePreserved &&
+                out.afterStream2Complete.art1CritiquePreserved,
+              "Stream #2 completion or merged critiques failed: " + JSON.stringify(out.afterStream2Complete)
+            );
+            assert(
+              out.afterStale1bError.liveLogText.includes("Stream 2b active log") &&
+                !out.afterStale1bError.hasErrBadge &&
+                out.afterStale1bError.btnDisabled === true &&
+                !out.afterStale1bError.bannerText.includes("Stale stream 1b error"),
+              "Stale Stream #1b error clobbered active Stream #2b: " + JSON.stringify(out.afterStale1bError)
+            );
+            assert(
+              out.afterStream3Error.hasErrBadge &&
+                out.afterStream3Error.bodyText.includes("VIRTUAL JUDGE: FAILED") &&
+                out.afterStream3Error.bodyText.includes("[error] Simulated upstream 429 rate limit") &&
+                out.afterStream3Error.btnDisabled === false &&
+                out.afterStream3Error.bannerText.includes("Simulated upstream 429 rate limit"),
+              "Stream error left stuck badge or missing error log: " + JSON.stringify(out.afterStream3Error)
+            );
+            assert(
+              out.sessionBadgeAfterBlock === "Session ses_test123456 · Turn 1" &&
+                out.intakeResultAfterBlock.includes("No scale detected"),
+              "Pre-gate block corrupted turn count or omitted warning: " + JSON.stringify(out)
+            );
+          } finally {
+            if (cdp) cdp.close();
+            try { chrome.kill("SIGKILL"); } catch (_) {}
+            try { fs.rmSync(profileDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); } catch (_) {}
+          }
+        }
+
+        main().catch((err) => {
+          console.error(err);
+          process.exit(1);
+        });
+        """
+    )
+
+    try:
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                    break
+            except OSError:
+                time.sleep(0.05)
+        env = {
+            **os.environ,
+            "CHROME_BIN": chrome_bin,
+            "WORKBENCH_URL": f"http://127.0.0.1:{port}",
+            "CDP_PORT": str(_free_port()),
+        }
+        proc = subprocess.run(
+            ["node", "-e", node_script],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert proc.returncode == 0, f"Chrome regression failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    finally:
+        server.should_exit = True
+        thread.join(timeout=5.0)

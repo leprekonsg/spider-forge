@@ -504,6 +504,19 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
             except (binascii.Error, ValueError) as exc:
                 raise HTTPException(status_code=400, detail="Invalid base64 image payload.") from exc
 
+        existing_session: dict | None = None
+        if req.session_id is not None:
+            conn_check = connect(db_path)
+            try:
+                existing_session = get_intake_session(conn_check, req.session_id.strip())
+            finally:
+                conn_check.close()
+            if existing_session is None:
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"Intake session '{req.session_id}' not found.",
+                )
+
         pre_gate: PhotoPreGateResult | None = None
         if req.run_pre_gate and img_bytes is not None:
             try:
@@ -552,9 +565,13 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
                         "route_decision": blocked_decision.model_dump(mode="json"),
                         "unsupported_request_id": None,
                         "notes": "",
-                        "session_id": req.session_id,
-                        "turn_count": 0,
-                        "last_interaction_id": None,
+                        "session_id": existing_session["id"] if existing_session is not None else None,
+                        "turn_count": existing_session["turn_count"] if existing_session is not None else 0,
+                        "last_interaction_id": (
+                            existing_session["last_interaction_id"]
+                            if existing_session is not None
+                            else None
+                        ),
                         "pre_gate": pre_gate.model_dump(mode="json"),
                         "spec_lookup": None,
                     }
@@ -634,8 +651,8 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
                         template_hint=extract.part_type or req.part_type or "unspecified",
                     )
                     for spec in spec_lookup.accepted_specs:
-                        accepted_from_spec[spec.key] = spec.value_mm
                         if spec.key not in clean_answers and spec.key not in merged:
+                            accepted_from_spec[spec.key] = spec.value_mm
                             merged[spec.key] = spec.value_mm
                             merged_u[spec.key] = spec.uncertainty_mm
                             evidence_by_key[spec.key] = spec_ev[spec.key]
@@ -758,8 +775,8 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
                         template_hint=extract.part_type or "unspecified",
                     )
                     for spec in spec_lookup.accepted_specs:
-                        accepted_from_spec[spec.key] = spec.value_mm
                         if spec.key not in clean_answers and spec.key not in merged:
+                            accepted_from_spec[spec.key] = spec.value_mm
                             merged[spec.key] = spec.value_mm
                             merged_u[spec.key] = spec.uncertainty_mm
                             evidence_by_key[spec.key] = spec_ev[spec.key]

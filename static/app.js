@@ -1031,6 +1031,37 @@ async function runVirtualJudgeForActiveArtifact() {
   }
 
   let completedEvent = null;
+  let latestAssemblyPassed = null;
+
+  const mergeJudgedBuild = (existing, updated, judgedLabel) => {
+    if (!existing || !existing.artifacts || !updated || !updated.artifacts) {
+      return updated;
+    }
+    const prevByLabel = new Map(existing.artifacts.map((a) => [a.label, a]));
+    return {
+      ...updated,
+      artifacts: updated.artifacts.map((art) => {
+        if (art.label === judgedLabel) return art;
+        const prev = prevByLabel.get(art.label);
+        if (
+          prev &&
+          prev.gate_report &&
+          prev.gate_report.visual_critique &&
+          (!art.gate_report || !art.gate_report.visual_critique)
+        ) {
+          return {
+            ...art,
+            render_plate_url: art.render_plate_url || prev.render_plate_url,
+            gate_report: {
+              ...art.gate_report,
+              visual_critique: prev.gate_report.visual_critique,
+            },
+          };
+        }
+        return art;
+      }),
+    };
+  };
 
   const handleEvent = (ev) => {
     if (!ev || typeof ev !== "object") return;
@@ -1038,6 +1069,7 @@ async function runVirtualJudgeForActiveArtifact() {
     if (evName === "plate_ready") {
       if (!isCurrentStream()) return;
       const assemblyPassed = Boolean(ev.assembly_report && ev.assembly_report.passed);
+      latestAssemblyPassed = assemblyPassed;
       headerStrip.replaceChildren(
         el("span", { className: "badge warn", text: "VIRTUAL JUDGE: STREAMING…" }),
         el("span", { className: "badge neutral", text: "ADVISORY ONLY" }),
@@ -1087,22 +1119,27 @@ async function runVirtualJudgeForActiveArtifact() {
       completedEvent = ev;
       const updatedBuild = ev.build;
       const critique = ev.critique || (ev.result && ev.result.critique);
+      let mergedBuild = updatedBuild;
       if (updatedBuild) {
-        state.builds = state.builds.map((b) =>
-          b.build_id === updatedBuild.build_id ? updatedBuild : b
-        );
+        state.builds = state.builds.map((b) => {
+          if (b.build_id !== updatedBuild.build_id) return b;
+          mergedBuild = mergeJudgedBuild(b, updatedBuild, artifactLabel);
+          return mergedBuild;
+        });
         if (state.activeBuild && state.activeBuild.build_id === updatedBuild.build_id) {
-          state.activeBuild = updatedBuild;
-          renderReadinessFromBuild(updatedBuild);
-          const art =
-            updatedBuild.artifacts.find((a) => a.label === state.activeArtifactLabel) ||
-            updatedBuild.artifacts[0];
-          if (art) {
-            renderGateCertificate(art);
+          state.activeBuild = mergeJudgedBuild(state.activeBuild, mergedBuild, artifactLabel);
+          if (isCurrentStream()) {
+            renderReadinessFromBuild(state.activeBuild);
+            const art =
+              state.activeBuild.artifacts.find((a) => a.label === state.activeArtifactLabel) ||
+              state.activeBuild.artifacts[0];
+            if (art) {
+              renderGateCertificate(art);
+            }
           }
         }
       }
-      if (critique && isStillViewing()) {
+      if (critique && isCurrentStream()) {
         const modeNote = ev.offline_used
           ? "deterministic offline mode"
           : critique.model || "Gemini";
@@ -1175,7 +1212,21 @@ async function runVirtualJudgeForActiveArtifact() {
       throw new Error("Virtual Judge stream ended before completion.");
     }
   } catch (err) {
-    if (isStillViewing()) {
+    if (isCurrentStream()) {
+      const errBadges = [
+        el("span", { className: "badge err", text: "VIRTUAL JUDGE: FAILED" }),
+        el("span", { className: "badge neutral", text: "ADVISORY ONLY" }),
+      ];
+      if (latestAssemblyPassed !== null) {
+        errBadges.push(
+          el("span", {
+            className: badgeClass(latestAssemblyPassed),
+            text: latestAssemblyPassed ? "ASSEMBLY: CLEAR" : "ASSEMBLY: COLLISION",
+          })
+        );
+      }
+      headerStrip.replaceChildren(...errBadges);
+      appendLogLine(`[error] ${err.message}`);
       setBanner("err", `Virtual Judge failed: ${err.message}`);
     }
   } finally {
@@ -1188,6 +1239,7 @@ async function runVirtualJudgeForActiveArtifact() {
 
 async function loadArtifactPreview(build, artifact) {
   const loadSeq = ++state.stlLoadSeq;
+  state.judgeStreamSeq += 1;
   state.activeBuild = build;
   state.activePlan = build.clearance_plan;
   state.activeArtifactLabel = artifact.label;
@@ -2063,7 +2115,9 @@ function renderIntakeResult(result) {
   }
   if (result.session_id) {
     state.intakeSessionId = result.session_id;
-    state.intakeTurnCount = result.turn_count || state.intakeTurnCount + 1;
+    if (typeof result.turn_count === "number" && result.turn_count > 0) {
+      state.intakeTurnCount = result.turn_count;
+    }
     renderIntakeSessionBar();
   }
   box.classList.remove("hidden");
