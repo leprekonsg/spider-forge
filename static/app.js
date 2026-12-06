@@ -20,10 +20,14 @@ const state = {
   pendingMissingKeys: [],
   chargingRequired: false,
   lastIntake: null,
+  lastSpecLookup: null,
+  intakeSessionId: null,
+  intakeTurnCount: 0,
   activePlan: null,
   activeBuild: null,
   activeArtifactLabel: null,
   stlLoadSeq: 0,
+  judgeStreamSeq: 0,
   mesh: null,
   cam: { yaw: 0.68, pitch: 0.46, zoom: 1.0, preset: "iso", animFrame: 0, dragging: false, lastX: 0, lastY: 0 },
 };
@@ -982,6 +986,7 @@ async function runVirtualJudgeForActiveArtifact() {
     setBanner("warn", "Build and select an artifact before running Virtual Judge.");
     return;
   }
+  const streamSeq = ++state.judgeStreamSeq;
   const buildId = state.activeBuild.build_id;
   const artifactLabel = state.activeArtifactLabel;
   const btn = document.getElementById("btn-run-judge");
@@ -989,32 +994,192 @@ async function runVirtualJudgeForActiveArtifact() {
     btn.disabled = true;
     btn.textContent = "Judging…";
   }
-  try {
-    const res = await apiJson(`/api/builds/${encodeURIComponent(buildId)}/judge`, {
-      method: "POST",
-      body: JSON.stringify({ artifact_label: artifactLabel, offline: false }),
-    });
-    const updatedBuild = res.build;
-    state.builds = state.builds.map((b) => (b.build_id === updatedBuild.build_id ? updatedBuild : b));
-    if (state.activeBuild && state.activeBuild.build_id === updatedBuild.build_id) {
-      state.activeBuild = updatedBuild;
-      renderReadinessFromBuild(updatedBuild);
-      const art =
-        updatedBuild.artifacts.find((a) => a.label === state.activeArtifactLabel) ||
-        updatedBuild.artifacts[0];
-      if (art) {
-        renderGateCertificate(art);
+
+  const isStillViewing = () =>
+    Boolean(
+      state.activeBuild &&
+        state.activeBuild.build_id === buildId &&
+        state.activeArtifactLabel === artifactLabel
+    );
+  const isCurrentStream = () => streamSeq === state.judgeStreamSeq && isStillViewing();
+
+  const body = document.getElementById("virtual-judge-body");
+  const headerStrip = el("div", { className: "judge-header-strip" }, [
+    el("span", { className: "badge warn", text: "VIRTUAL JUDGE: STREAMING…" }),
+    el("span", { className: "badge neutral", text: "ADVISORY ONLY" }),
+  ]);
+  const plateSlot = el("div", { className: "judge-plate-slot" });
+  const liveLog = el("pre", {
+    className: "judge-live-log",
+    "aria-live": "polite",
+    text: `[start] Rendering 4-view plate & assembly check for ${artifactLabel}…\n`,
+  });
+  let thoughtNode = null;
+  let textProgressNode = null;
+
+  const appendLogLine = (line) => {
+    thoughtNode = null;
+    textProgressNode = null;
+    liveLog.appendChild(document.createTextNode(`${line}\n`));
+    liveLog.scrollTop = liveLog.scrollHeight;
+  };
+
+  if (body && isCurrentStream()) {
+    body.replaceChildren(
+      el("div", { className: "judge-stream-stage" }, [headerStrip, plateSlot, liveLog])
+    );
+  }
+
+  let completedEvent = null;
+
+  const handleEvent = (ev) => {
+    if (!ev || typeof ev !== "object") return;
+    const evName = ev.event;
+    if (evName === "plate_ready") {
+      if (!isCurrentStream()) return;
+      const assemblyPassed = Boolean(ev.assembly_report && ev.assembly_report.passed);
+      headerStrip.replaceChildren(
+        el("span", { className: "badge warn", text: "VIRTUAL JUDGE: STREAMING…" }),
+        el("span", { className: "badge neutral", text: "ADVISORY ONLY" }),
+        el("span", {
+          className: badgeClass(assemblyPassed),
+          text: assemblyPassed ? "ASSEMBLY: CLEAR" : "ASSEMBLY: COLLISION",
+        })
+      );
+      if (ev.render_plate_url) {
+        plateSlot.replaceChildren(
+          el("div", { className: "judge-plate-wrap" }, [
+            el("img", {
+              className: "judge-plate-img",
+              src: `${ev.render_plate_url}?v=${Date.now()}`,
+              alt: `4-view engineering inspection plate for ${artifactLabel}`,
+            }),
+          ])
+        );
+      }
+      const asmSummary = (ev.assembly_report && ev.assembly_report.summary) || "Plate ready.";
+      appendLogLine(`[plate_ready] ${asmSummary}`);
+    } else if (evName === "status") {
+      if (!isCurrentStream()) return;
+      appendLogLine(`[status] ${ev.message || "Streaming visual rubric…"}`);
+    } else if (evName === "thought_delta") {
+      if (!isCurrentStream() || !ev.text) return;
+      if (!thoughtNode) {
+        liveLog.appendChild(document.createTextNode("[thought] "));
+        thoughtNode = document.createTextNode("");
+        liveLog.appendChild(thoughtNode);
+        liveLog.appendChild(document.createTextNode("\n"));
+      }
+      thoughtNode.textContent += String(ev.text);
+      liveLog.scrollTop = liveLog.scrollHeight;
+    } else if (evName === "text_delta") {
+      if (!isCurrentStream()) return;
+      if (!textProgressNode) {
+        textProgressNode = document.createTextNode("");
+        liveLog.appendChild(textProgressNode);
+        liveLog.appendChild(document.createTextNode("\n"));
+      }
+      textProgressNode.textContent = `[rubric] streaming JSON (${ev.chars || 0} chars)…`;
+      liveLog.scrollTop = liveLog.scrollHeight;
+    } else if (evName === "error") {
+      throw new Error(ev.detail || "Virtual Judge stream failed.");
+    } else if (evName === "completed") {
+      completedEvent = ev;
+      const updatedBuild = ev.build;
+      const critique = ev.critique || (ev.result && ev.result.critique);
+      if (updatedBuild) {
+        state.builds = state.builds.map((b) =>
+          b.build_id === updatedBuild.build_id ? updatedBuild : b
+        );
+        if (state.activeBuild && state.activeBuild.build_id === updatedBuild.build_id) {
+          state.activeBuild = updatedBuild;
+          renderReadinessFromBuild(updatedBuild);
+          const art =
+            updatedBuild.artifacts.find((a) => a.label === state.activeArtifactLabel) ||
+            updatedBuild.artifacts[0];
+          if (art) {
+            renderGateCertificate(art);
+          }
+        }
+      }
+      if (critique && isStillViewing()) {
+        const modeNote = ev.offline_used
+          ? "deterministic offline mode"
+          : critique.model || "Gemini";
+        setBanner(
+          critique.verdict === "FAIL" ? "err" : critique.verdict === "WARN" ? "warn" : "ok",
+          `Virtual Judge (${modeNote}) for ${artifactLabel}: ${critique.verdict} (advisory only).`
+        );
       }
     }
-    const modeNote = res.offline_used ? "deterministic offline mode" : res.critique.model || "Gemini";
-    setBanner(
-      res.critique.verdict === "FAIL" ? "err" : res.critique.verdict === "WARN" ? "warn" : "ok",
-      `Virtual Judge (${modeNote}) for ${artifactLabel}: ${res.critique.verdict} (advisory only).`
-    );
+  };
+
+  try {
+    const resp = await fetch(`/api/builds/${encodeURIComponent(buildId)}/judge/stream`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "text/event-stream",
+      },
+      body: JSON.stringify({ artifact_label: artifactLabel, offline: false }),
+    });
+    if (!resp.ok) {
+      const errBody = await resp.json().catch(() => ({}));
+      const detail =
+        typeof errBody.detail === "string"
+          ? errBody.detail
+          : JSON.stringify(errBody.detail || errBody);
+      throw new Error(detail || `HTTP ${resp.status}`);
+    }
+    if (!resp.body || typeof resp.body.getReader !== "function") {
+      throw new Error("Streaming response body is unavailable in this browser.");
+    }
+
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder("utf-8");
+    let buffer = "";
+
+    const processLine = (rawLine) => {
+      const line = rawLine.replace(/\r$/, "");
+      if (!line.startsWith("data:")) return;
+      const jsonText = line.slice(5).trim();
+      if (!jsonText) return;
+      const parsed = JSON.parse(jsonText);
+      handleEvent(parsed);
+    };
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (value) {
+        buffer += decoder.decode(value, { stream: true });
+        let idx = buffer.indexOf("\n");
+        while (idx !== -1) {
+          const line = buffer.slice(0, idx);
+          buffer = buffer.slice(idx + 1);
+          processLine(line);
+          idx = buffer.indexOf("\n");
+        }
+      }
+      if (done) {
+        buffer += decoder.decode();
+        if (buffer.trim()) {
+          for (const rem of buffer.split("\n")) {
+            processLine(rem);
+          }
+        }
+        break;
+      }
+    }
+
+    if (!completedEvent && isCurrentStream()) {
+      throw new Error("Virtual Judge stream ended before completion.");
+    }
   } catch (err) {
-    setBanner("err", `Virtual Judge failed: ${err.message}`);
+    if (isStillViewing()) {
+      setBanner("err", `Virtual Judge failed: ${err.message}`);
+    }
   } finally {
-    if (btn) {
+    if (btn && streamSeq === state.judgeStreamSeq) {
       btn.disabled = false;
       btn.textContent = "Run Virtual Judge";
     }
@@ -1027,6 +1192,12 @@ async function loadArtifactPreview(build, artifact) {
   state.activePlan = build.clearance_plan;
   state.activeArtifactLabel = artifact.label;
   state.mesh = null;
+
+  const btnJudge = document.getElementById("btn-run-judge");
+  if (btnJudge) {
+    btnJudge.disabled = false;
+    btnJudge.textContent = "Run Virtual Judge";
+  }
 
   renderReadinessFromBuild(build);
   renderToleranceGauge(build.clearance_plan, build.template_name);
@@ -1382,34 +1553,65 @@ function setInputMode(mode) {
   document.getElementById("form-knob").classList.toggle("hidden", isIntake || state.template !== "d_shaft_knob");
 }
 
+function renderIntakeSessionBar() {
+  const bar = document.getElementById("intake-session-bar");
+  const badge = document.getElementById("intake-session-badge");
+  if (!bar || !badge) return;
+  if (!state.intakeSessionId) {
+    bar.classList.add("hidden");
+    badge.textContent = "";
+    return;
+  }
+  bar.classList.remove("hidden");
+  badge.textContent = `Session ${state.intakeSessionId} · Turn ${state.intakeTurnCount || 1}`;
+}
+
+function resetIntakeSession() {
+  state.intakeSessionId = null;
+  state.intakeTurnCount = 0;
+  state.lastIntake = null;
+  state.lastSpecLookup = null;
+  renderIntakeSessionBar();
+  renderIntakeResult(null);
+  renderSpecLookupResult(null);
+}
+
 function clearEvidenceBindings() {
   state.evidenceBindings = { template: null, byField: {} };
   state.pendingMissingKeys = [];
   state.chargingRequired = false;
+  state.intakeSessionId = null;
+  state.intakeTurnCount = 0;
   clearMissingInputHighlights();
+  renderIntakeSessionBar();
   renderEvidenceBanner();
 }
 
-function activeEvidenceIdsForTemplate(tpl) {
+function activeEvidenceBindingsForTemplate(tpl) {
   if (state.evidenceBindings.template !== tpl) return [];
   const form = document.getElementById(tpl === "cradle_shim" ? "form-shim" : "form-knob");
   if (!form) return [];
-  const ids = [];
+  const active = [];
   for (const [fieldName, binding] of Object.entries(state.evidenceBindings.byField)) {
     const fieldEl = form.elements[fieldName];
     if (!fieldEl || fieldEl.value === "") continue;
     const val = Number(fieldEl.value);
     if (Number.isFinite(val) && Math.abs(val - binding.acceptedValue) <= 1e-6) {
-      ids.push(binding.evidenceId);
+      active.push(binding);
     }
   }
-  return ids;
+  return active;
+}
+
+function activeEvidenceIdsForTemplate(tpl) {
+  return activeEvidenceBindingsForTemplate(tpl).map((b) => b.evidenceId);
 }
 
 function renderEvidenceBanner() {
   const box = document.getElementById("evidence-banner");
   if (!box) return;
-  const activeIds = activeEvidenceIdsForTemplate(state.template);
+  const activeBindings = activeEvidenceBindingsForTemplate(state.template);
+  const activeIds = activeBindings.map((b) => b.evidenceId);
   const hasEvidence = activeIds.length > 0;
   const hasMissing = state.evidenceBindings.template === state.template && state.pendingMissingKeys.length > 0;
   if (!hasEvidence && !hasMissing) {
@@ -1419,12 +1621,20 @@ function renderEvidenceBanner() {
   }
   box.classList.remove("hidden");
   box.classList.toggle("warn", hasMissing);
+  const specCount = activeBindings.filter((b) => b.source === "MANUFACTURER_SPEC").length;
+  const photoCount = activeBindings.length - specCount;
+  let summaryLabel = `Photo evidence attached (${activeIds.length} verified readings)`;
+  if (hasMissing) {
+    summaryLabel = specCount > 0
+      ? `Photo + MANUFACTURER_SPEC evidence (${activeIds.length}) — measure highlighted missing fields`
+      : `Photo evidence (${activeIds.length}) — measure highlighted missing fields`;
+  } else if (specCount > 0 && photoCount > 0) {
+    summaryLabel = `Photo + MANUFACTURER_SPEC evidence attached (${activeIds.length} verified readings)`;
+  } else if (specCount > 0) {
+    summaryLabel = `MANUFACTURER_SPEC evidence attached (${specCount} verified readings)`;
+  }
   const topRow = el("div", { className: "evidence-banner-row" }, [
-    el("strong", {
-      text: hasMissing
-        ? `Photo evidence (${activeIds.length}) — measure highlighted missing fields`
-        : `Photo evidence attached (${activeIds.length} verified readings)`,
-    }),
+    el("strong", { text: summaryLabel }),
     el("button", {
       type: "button",
       className: "btn tiny",
@@ -1573,7 +1783,12 @@ function applyIntakeToInputs(result) {
     setBanner("warn", "No verified template matched this intake result.");
     return;
   }
+  const preservedSessionId = result.session_id || state.intakeSessionId;
+  const preservedTurnCount = result.turn_count || state.intakeTurnCount;
   setTemplate(tpl);
+  state.intakeSessionId = preservedSessionId;
+  state.intakeTurnCount = preservedTurnCount;
+  renderIntakeSessionBar();
   setInputMode("manual");
   clearMissingInputHighlights();
 
@@ -1582,6 +1797,7 @@ function applyIntakeToInputs(result) {
   const accepted = result.merged_measurements || result.accepted_from_photo || {};
   const uncertainties = result.merged_uncertainties_mm || result.accepted_uncertainties_mm || {};
   const evidenceByKey = result.evidence_by_key || {};
+  const specKeys = new Set(Object.keys(result.accepted_from_spec || {}));
 
   const byField = {};
   for (const [key, val] of Object.entries(accepted)) {
@@ -1595,6 +1811,7 @@ function applyIntakeToInputs(result) {
           key,
           evidenceId: evidenceByKey[key],
           acceptedValue: Number(val),
+          source: specKeys.has(key) ? "MANUFACTURER_SPEC" : "PHOTO_INTAKE",
         };
       }
     }
@@ -1653,6 +1870,189 @@ function routeOutcomeBadgeClass(outcome) {
   return "badge neutral";
 }
 
+function isSafeHttpUrl(url) {
+  return typeof url === "string" && /^https?:\/\//i.test(url.trim());
+}
+
+function applySpecLookupToInputs(specResult, { switchToManual = false } = {}) {
+  const specs = (specResult && specResult.accepted_specs) || [];
+  if (!specs.length) return 0;
+
+  let targetTpl = state.template;
+  const activeMap = INTAKE_KEY_TO_INPUT[targetTpl] || {};
+  const matchesActive = specs.some((s) => Boolean(activeMap[s.key]));
+  if (!matchesActive) {
+    for (const candidateTpl of ["cradle_shim", "d_shaft_knob"]) {
+      const m = INTAKE_KEY_TO_INPUT[candidateTpl] || {};
+      if (specs.some((s) => Boolean(m[s.key]))) {
+        targetTpl = candidateTpl;
+        const preservedSessionId = state.intakeSessionId;
+        const preservedTurnCount = state.intakeTurnCount;
+        setTemplate(targetTpl);
+        state.intakeSessionId = preservedSessionId;
+        state.intakeTurnCount = preservedTurnCount;
+        renderIntakeSessionBar();
+        break;
+      }
+    }
+  }
+
+  const form = document.getElementById(targetTpl === "cradle_shim" ? "form-shim" : "form-knob");
+  const mapping = INTAKE_KEY_TO_INPUT[targetTpl] || {};
+  const evidenceByKey = (specResult && specResult.evidence_by_key) || {};
+  if (state.evidenceBindings.template !== targetTpl) {
+    state.evidenceBindings = { template: targetTpl, byField: {} };
+  }
+
+  let applied = 0;
+  for (const spec of specs) {
+    const pair = mapping[spec.key];
+    if (!pair) continue;
+    const [valField, uField] = pair;
+    const fieldEl = form.elements[valField];
+    if (!fieldEl) continue;
+    fieldEl.value = String(spec.value_mm);
+    fieldEl.classList.remove("input-missing");
+    state.pendingMissingKeys = state.pendingMissingKeys.filter((k) => k !== spec.key);
+    if (evidenceByKey[spec.key]) {
+      state.evidenceBindings.byField[valField] = {
+        key: spec.key,
+        evidenceId: evidenceByKey[spec.key],
+        acceptedValue: Number(spec.value_mm),
+        source: "MANUFACTURER_SPEC",
+      };
+    }
+    if (uField && form.elements[uField] && spec.uncertainty_mm !== undefined && spec.uncertainty_mm !== null) {
+      form.elements[uField].value = String(spec.uncertainty_mm);
+    }
+    applied += 1;
+  }
+
+  renderEvidenceBanner();
+  if (switchToManual) {
+    setInputMode("manual");
+    if (state.pendingMissingKeys.length === 0) {
+      runPlan(targetTpl).catch((err) => setBanner("err", err.message));
+    }
+  }
+  return applied;
+}
+
+function renderSpecLookupResult(specResult) {
+  const box = document.getElementById("intake-spec-result");
+  state.lastSpecLookup = specResult;
+  if (!box) return;
+  if (!specResult) {
+    box.classList.add("hidden");
+    box.replaceChildren();
+    return;
+  }
+  box.classList.remove("hidden");
+  const accepted = specResult.accepted_specs || [];
+  const rejected = specResult.rejected_specs || [];
+  const nodes = [
+    el("div", { className: "intake-result-head" }, [
+      el("span", {
+        className: accepted.length > 0 ? "badge ok" : "badge warn",
+        text: accepted.length > 0 ? "MANUFACTURER_SPEC" : "NO VERIFIED SPECS",
+      }),
+      el("span", { className: "metric-chip", text: `${accepted.length} accepted` }),
+    ]),
+    el("div", { text: `Datasheet query: ${specResult.hardware_query || ""}` }),
+  ];
+
+  if (accepted.length > 0) {
+    nodes.push(
+      el(
+        "ul",
+        { className: "intake-list" },
+        accepted.map((s) => {
+          const itemChildren = [
+            el("span", {
+              text: `${s.key}: ${Number(s.value_mm).toFixed(2)} mm (±${Number(s.uncertainty_mm || 0.3).toFixed(2)})`,
+            }),
+            el("span", { className: "spec-quote", text: `“${s.verbatim_quote}”` }),
+          ];
+          if (isSafeHttpUrl(s.source_url)) {
+            itemChildren.push(
+              el("a", {
+                className: "spec-source-link",
+                href: s.source_url,
+                target: "_blank",
+                rel: "noopener noreferrer",
+                text: s.source_title || s.source_url,
+              })
+            );
+          }
+          return el("li", {}, itemChildren);
+        })
+      )
+    );
+    nodes.push(
+      el("button", {
+        id: "btn-apply-specs",
+        type: "button",
+        className: "btn ink full",
+        text: "View Applied Manufacturer Specs",
+        onClick: () => applySpecLookupToInputs(specResult, { switchToManual: true }),
+      })
+    );
+  }
+
+  if (rejected.length > 0) {
+    nodes.push(el("div", { className: "intake-subhead", text: `Rejected spec candidates (${rejected.length})` }));
+    nodes.push(
+      el(
+        "ul",
+        { className: "intake-list" },
+        rejected.map((r) => el("li", { text: `${r.key || "(empty)"} — ${r.reason}` }))
+      )
+    );
+  }
+
+  box.replaceChildren(...nodes);
+}
+
+async function runSpecLookup() {
+  const input = document.getElementById("intake-hardware-query");
+  const query = input ? input.value.trim() : "";
+  if (!query) {
+    setBanner("warn", "Enter a hardware model or datasheet query first.");
+    if (input) input.focus();
+    return null;
+  }
+  const btn = document.getElementById("btn-spec-lookup");
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "Looking up…";
+  }
+  try {
+    setBanner("warn", `Looking up grounded manufacturer specs for "${query}"…`);
+    const res = await apiJson("/api/spec-lookup", {
+      method: "POST",
+      body: JSON.stringify({
+        hardware_query: query,
+        part_type: state.template,
+      }),
+    });
+    renderSpecLookupResult(res);
+    const applied = applySpecLookupToInputs(res, { switchToManual: false });
+    const count = (res.accepted_specs || []).length;
+    setBanner(
+      count > 0 ? "ok" : "warn",
+      count > 0
+        ? `Verified ${count} MANUFACTURER_SPEC reading(s) (${applied} applied to ${humanTemplateName(state.template)}).`
+        : "No datasheet dimensions passed verbatim quote + URL verification."
+    );
+    return res;
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "Lookup Datasheet";
+    }
+  }
+}
+
 function renderIntakeResult(result) {
   const box = document.getElementById("intake-result");
   state.lastIntake = result;
@@ -1660,6 +2060,11 @@ function renderIntakeResult(result) {
     box.classList.add("hidden");
     box.replaceChildren();
     return;
+  }
+  if (result.session_id) {
+    state.intakeSessionId = result.session_id;
+    state.intakeTurnCount = result.turn_count || state.intakeTurnCount + 1;
+    renderIntakeSessionBar();
   }
   box.classList.remove("hidden");
   const decision = result.route_decision || {};
@@ -1674,6 +2079,17 @@ function renderIntakeResult(result) {
     el("div", { text: decision.reason || "" }),
   ];
 
+  const preGateWarnings = (result.pre_gate && result.pre_gate.warnings) || [];
+  if (preGateWarnings.length > 0) {
+    nodes.push(
+      el(
+        "div",
+        { className: "alert-stack" },
+        preGateWarnings.map((w) => el("div", { className: "notice warn", text: w }))
+      )
+    );
+  }
+
   const acceptedEntries = Object.entries(result.accepted_from_photo || {});
   if (acceptedEntries.length > 0) {
     nodes.push(el("div", { className: "intake-subhead", text: `Accepted from photo (${acceptedEntries.length})` }));
@@ -1685,6 +2101,25 @@ function renderIntakeResult(result) {
           const u = (result.accepted_uncertainties_mm || {})[k];
           return el("li", { text: `${k}: ${Number(v).toFixed(2)} mm${u ? ` (±${Number(u).toFixed(2)})` : ""}` });
         })
+      )
+    );
+  }
+
+  const specAccepted = (result.spec_lookup && result.spec_lookup.accepted_specs) || [];
+  if (specAccepted.length > 0) {
+    nodes.push(
+      el("div", {
+        className: "intake-subhead",
+        text: `Accepted from datasheet · MANUFACTURER_SPEC (${specAccepted.length})`,
+      })
+    );
+    nodes.push(
+      el(
+        "ul",
+        { className: "intake-list" },
+        specAccepted.map((s) =>
+          el("li", { text: `${s.key}: ${Number(s.value_mm).toFixed(2)} mm — “${s.verbatim_quote}”` })
+        )
       )
     );
   }
@@ -1746,13 +2181,27 @@ async function runPhotoIntake({ useSampleReplay = false } = {}) {
   const desc = form.elements["description"].value.trim();
   const fileInput = form.elements["photo"];
   const file = fileInput && fileInput.files && fileInput.files[0] ? fileInput.files[0] : null;
+  const hwQuery = form.elements["hardware_query"] ? form.elements["hardware_query"].value.trim() : "";
+  const enableCodeExec = form.elements["enable_code_execution"]
+    ? Boolean(form.elements["enable_code_execution"].checked)
+    : false;
   const payload = {
     description: desc,
     use_sample_replay: Boolean(useSampleReplay),
+    enable_code_execution: enableCodeExec,
   };
+  if (state.intakeSessionId) {
+    payload.session_id = state.intakeSessionId;
+  } else {
+    payload.start_session = true;
+  }
+  if (!useSampleReplay && hwQuery) {
+    payload.hardware_query = hwQuery;
+  }
   if (!useSampleReplay && file) {
     payload.image_base64 = await readFileAsBase64(file);
     payload.image_mime_type = file.type || "application/octet-stream";
+    payload.run_pre_gate = true;
   }
   setBanner("warn", useSampleReplay ? "Running offline photo intake replay..." : "Inspecting input through evidence gate & router...");
   const result = await apiJson("/api/intake", {
@@ -1984,6 +2433,23 @@ function setupEvents() {
       setBanner("err", err.message);
     }
   });
+  const btnSpecLookup = document.getElementById("btn-spec-lookup");
+  if (btnSpecLookup) {
+    btnSpecLookup.addEventListener("click", async () => {
+      try {
+        await runSpecLookup();
+      } catch (err) {
+        setBanner("err", err.message);
+      }
+    });
+  }
+  const btnResetSession = document.getElementById("btn-intake-reset-session");
+  if (btnResetSession) {
+    btnResetSession.addEventListener("click", () => {
+      resetIntakeSession();
+      setBanner("ok", "Intake session reset.");
+    });
+  }
   document.getElementById("form-intake").addEventListener("submit", async (e) => {
     e.preventDefault();
     try {

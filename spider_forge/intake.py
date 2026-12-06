@@ -18,8 +18,10 @@ import base64
 import json
 import os
 import re
+import sqlite3
+import uuid
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -28,6 +30,12 @@ from spider_forge.config import (
     gemini_api_key,
     offline_replay,
     thinking_extract,
+)
+from spider_forge.db import (
+    get_intake_session,
+    log_unsupported_request,
+    record_measurement_evidence,
+    save_intake_session,
 )
 from spider_forge.router import route_request
 from spider_forge.schemas import PartRequest, RouteDecision
@@ -50,6 +58,14 @@ INTAKE_SYSTEM_INSTRUCTION = (
     "unseen device thickness, or underside cable cutouts). List every critical "
     "mating feature that is NOT directly measurable in `obscured_features` and set "
     "`is_obscured=true` if uncertain."
+)
+
+CODE_EXECUTION_RULER_HINT = (
+    " When a physical ruler, scale bar, or reference object is visible in the photo, "
+    "use Python code execution to measure pixel spans between ruler ticks and the part "
+    "edges, compute exact pixel-to-mm ratios (including perspective/homography correction "
+    "if needed), and cite the visible ruler ticks in `visual_cue`. "
+    "Never guess or extrapolate obscured mating features."
 )
 
 
@@ -311,21 +327,57 @@ def validate_photo_bytes(
     return norm_mime
 
 
-def extract_from_photo_bytes(
-    data: bytes,
-    mime_type: str,
+def _photo_extract_response_format() -> dict[str, Any]:
+    """Return byte-identical TextResponseFormat dict for PhotoIntakeExtract."""
+    return {
+        "type": "text",
+        "mime_type": "application/json",
+        "schema": PhotoIntakeExtract.model_json_schema(),
+    }
+
+
+def _parse_photo_extract_json(output_text: str) -> PhotoIntakeExtract:
+    """Validate PhotoIntakeExtract JSON cleanly, tolerating optional markdown code fences."""
+    cleaned = output_text.strip()
+    try:
+        return PhotoIntakeExtract.model_validate_json(cleaned)
+    except Exception:
+        pass
+    fence_match = re.search(r"```(?:json)?\s*(\{.*\})\s*```", cleaned, flags=re.DOTALL)
+    if fence_match:
+        return PhotoIntakeExtract.model_validate_json(fence_match.group(1).strip())
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start != -1 and end > start:
+        return PhotoIntakeExtract.model_validate_json(cleaned[start : end + 1])
+    return PhotoIntakeExtract.model_validate_json(cleaned)
+
+
+def extract_intake_turn(
     *,
+    image_bytes: bytes | None = None,
+    mime_type: str | None = None,
     prompt: str = "Extract visible ruler-backed part dimensions and list obscured mating features.",
+    previous_interaction_id: str | None = None,
+    enable_code_execution: bool = False,
     model: str | None = None,
     thinking_level: str | None = None,
     max_image_bytes: int = MAX_PHOTO_UPLOAD_BYTES,
-) -> PhotoIntakeExtract:
-    """Read an in-memory image via Gemini 4 Interactions API (`google-genai`).
+) -> tuple[PhotoIntakeExtract, str | None]:
+    """Execute one stateful photo or text follow-up turn via Gemini 4 Interactions API.
 
-    Enforces MIME allowlist, magic-byte signature, and byte-size cap strictly in
-    memory before encoding. Never writes uploaded bytes to disk.
+    Resends byte-identical `INTAKE_SYSTEM_INSTRUCTION` and `response_format` on
+    every turn of a same-model `previous_interaction_id` chain to preserve
+    implicit prefix caching. Supports optional Python `code_execution` for
+    analog ruler tick-to-pixel homography math.
     """
-    norm_mime = validate_photo_bytes(data, mime_type, max_image_bytes=max_image_bytes)
+    norm_mime: str | None = None
+    if image_bytes is not None:
+        norm_mime = validate_photo_bytes(
+            image_bytes, mime_type or "", max_image_bytes=max_image_bytes
+        )
+    elif not prompt.strip():
+        raise ValueError("extract_intake_turn requires either image_bytes or a non-empty prompt.")
 
     if offline_replay():
         raise RuntimeError(
@@ -335,9 +387,21 @@ def extract_from_photo_bytes(
     resolved_model = (model or "").strip() or extract_model()
     resolved_thinking = (thinking_level or "").strip().lower() or thinking_extract()
 
-    b64 = base64.b64encode(data).decode("ascii")
+    effective_prompt = prompt.strip()
+    if enable_code_execution:
+        effective_prompt = f"{effective_prompt}{CODE_EXECUTION_RULER_HINT}"
+
+    if image_bytes is not None and norm_mime is not None:
+        b64 = base64.b64encode(image_bytes).decode("ascii")
+        input_payload: Any = [
+            {"type": "text", "text": effective_prompt},
+            {"type": "image", "mime_type": norm_mime, "data": b64},
+        ]
+    else:
+        input_payload = effective_prompt
 
     try:
+        # Unified google-genai SDK only (legacy google-cloud-aiplatform / google-generativeai unsupported).
         from google import genai
     except ImportError as exc:
         raise RuntimeError(
@@ -352,23 +416,22 @@ def extract_from_photo_bytes(
         )
     client = genai.Client(api_key=api_key)
 
+    create_kwargs: dict[str, Any] = {
+        "model": resolved_model,
+        "system_instruction": INTAKE_SYSTEM_INSTRUCTION,
+        "input": input_payload,
+        "store": True,
+        "generation_config": {"thinking_level": resolved_thinking},
+        "response_format": _photo_extract_response_format(),
+        "timeout": REQUEST_TIMEOUT_S,
+    }
+    if previous_interaction_id and previous_interaction_id.strip():
+        create_kwargs["previous_interaction_id"] = previous_interaction_id.strip()
+    if enable_code_execution:
+        create_kwargs["tools"] = [{"type": "code_execution"}]
+
     try:
-        interaction = client.interactions.create(
-            model=resolved_model,
-            system_instruction=INTAKE_SYSTEM_INSTRUCTION,
-            input=[
-                {"type": "text", "text": prompt},
-                {"type": "image", "mime_type": norm_mime, "data": b64},
-            ],
-            store=True,
-            generation_config={"thinking_level": resolved_thinking},
-            response_format={
-                "type": "text",
-                "mime_type": "application/json",
-                "schema": PhotoIntakeExtract.model_json_schema(),
-            },
-            timeout=REQUEST_TIMEOUT_S,
-        )
+        interaction = client.interactions.create(**create_kwargs)
     except Exception as exc:  # noqa: BLE001 - redact secrets before surfacing
         status = getattr(exc, "status_code", None)
         if status is None:
@@ -386,7 +449,276 @@ def extract_from_photo_bytes(
     output_text = getattr(interaction, "output_text", None)
     if not isinstance(output_text, str) or not output_text.strip():
         raise RuntimeError("Gemini intake returned empty output.")
-    return PhotoIntakeExtract.model_validate_json(output_text)
+
+    parsed = _parse_photo_extract_json(output_text)
+    raw_id = getattr(interaction, "id", None)
+    interaction_id = raw_id.strip() if isinstance(raw_id, str) and raw_id.strip() else None
+    return parsed, interaction_id
+
+
+def extract_from_photo_bytes(
+    data: bytes,
+    mime_type: str,
+    *,
+    prompt: str = "Extract visible ruler-backed part dimensions and list obscured mating features.",
+    model: str | None = None,
+    thinking_level: str | None = None,
+    max_image_bytes: int = MAX_PHOTO_UPLOAD_BYTES,
+) -> PhotoIntakeExtract:
+    """Read an in-memory image via Gemini 4 Interactions API (`google-genai`).
+
+    Enforces MIME allowlist, magic-byte signature, and byte-size cap strictly in
+    memory before encoding. Never writes uploaded bytes to disk.
+    """
+    extract, _ = extract_intake_turn(
+        image_bytes=data,
+        mime_type=mime_type,
+        prompt=prompt,
+        model=model,
+        thinking_level=thinking_level,
+        max_image_bytes=max_image_bytes,
+    )
+    return extract
+
+
+class IntakeSessionTurnResult(BaseModel):
+    """Result of advancing a persisted multi-turn photo intake session."""
+
+    session_id: str
+    turn_count: int
+    last_interaction_id: str | None = None
+    extract: PhotoIntakeExtract
+    gated: GatedIntakeResult
+    merged_measurements: dict[str, float] = Field(default_factory=dict)
+    merged_uncertainties_mm: dict[str, float] = Field(default_factory=dict)
+    evidence_ids: list[str] = Field(default_factory=list)
+    evidence_by_key: dict[str, str] = Field(default_factory=dict)
+    route_decision: RouteDecision
+    unsupported_request_id: str | None = None
+
+
+def advance_intake_session(
+    conn: sqlite3.Connection,
+    policy: dict,
+    *,
+    session_id: str | None = None,
+    image_bytes: bytes | None = None,
+    image_mime: str | None = None,
+    description: str = "",
+    part_type: str | None = None,
+    charging_required: bool | None = None,
+    followup_answers: dict[str, float] | None = None,
+    replay_extract: PhotoIntakeExtract | None = None,
+    enable_code_execution: bool = False,
+    model: str | None = None,
+    thinking_level: str | None = None,
+) -> IntakeSessionTurnResult:
+    """Advance or create a stateful multi-turn intake session in SQLite.
+
+    Chains `previous_interaction_id` on live Gemini photo turns, accumulates
+    gated measurements and user follow-up answers with evidence provenance,
+    routes the merged request, and persists updated session state.
+    """
+    if session_id is not None:
+        sid = session_id.strip()
+        if not sid:
+            raise ValueError("session_id must be a non-empty string when provided.")
+        prev = get_intake_session(conn, sid)
+        if prev is None:
+            raise ValueError(f"Intake session '{sid}' not found.")
+    else:
+        sid = f"ses_{uuid.uuid4().hex[:12]}"
+        prev = None
+
+    clean_answers: dict[str, float] = {}
+    for raw_k, raw_v in (followup_answers or {}).items():
+        key = str(raw_k).strip()
+        val = float(raw_v)
+        if not key or val <= 0:
+            raise ValueError(
+                f"Follow-up measurement '{raw_k}' must be a positive number in mm."
+            )
+        clean_answers[key] = val
+
+    prev_turn_count = int(prev["turn_count"]) if prev is not None else 0
+    prev_interaction_id = prev["last_interaction_id"] if prev is not None else None
+    prev_model = prev["model"] if prev is not None else None
+    prev_part_type = prev["part_type"] if prev is not None else None
+    prev_description = prev["description"] if prev is not None else ""
+    prev_charging = bool(prev["charging_required"]) if prev is not None else False
+
+    merged_measurements: dict[str, float] = (
+        dict(prev["accepted_measurements"]) if prev is not None else {}
+    )
+    merged_uncertainties: dict[str, float] = (
+        dict(prev["accepted_uncertainties_mm"]) if prev is not None else {}
+    )
+    evidence_by_key: dict[str, str] = (
+        dict(prev["evidence_by_key"]) if prev is not None else {}
+    )
+
+    resolved_model = (model or "").strip() or prev_model or extract_model()
+    new_turn_count = prev_turn_count + 1
+
+    if replay_extract is not None:
+        extract = replay_extract
+        interaction_id = prev_interaction_id
+        photo_source = "PHOTO_REPLAY"
+        photo_read_label = "replay_fixture"
+    elif image_bytes is not None:
+        effective_desc = description.strip() or prev_description.strip()
+        turn_prompt = (
+            "Extract visible ruler-backed part dimensions and list obscured mating features. "
+            f"User description: {effective_desc or 'unspecified'}"
+        )
+        if prev is not None and merged_measurements:
+            known_str = ", ".join(
+                f"{k}={v}mm" for k, v in sorted(merged_measurements.items())
+            )
+            turn_prompt += f". Previously accepted measurements: {known_str}."
+        extract, new_interaction_id = extract_intake_turn(
+            image_bytes=image_bytes,
+            mime_type=image_mime,
+            prompt=turn_prompt,
+            previous_interaction_id=prev_interaction_id,
+            enable_code_execution=enable_code_execution,
+            model=resolved_model,
+            thinking_level=thinking_level,
+        )
+        interaction_id = new_interaction_id or prev_interaction_id
+        photo_source = "PHOTO_INTAKE"
+        photo_read_label = "gemini_photo_intake"
+    else:
+        extract = PhotoIntakeExtract(
+            part_type=(
+                part_type.strip()
+                if part_type and part_type.strip()
+                else prev_part_type
+            ),
+            description=description.strip() or prev_description,
+            charging_required=(
+                charging_required if charging_required is not None else prev_charging
+            ),
+        )
+        interaction_id = prev_interaction_id
+        photo_source = "USER_MEASUREMENT"
+        photo_read_label = "session_followup"
+
+    resolved_part_type = (
+        (part_type.strip() if part_type and part_type.strip() else None)
+        or (extract.part_type.strip() if extract.part_type and extract.part_type.strip() else None)
+        or prev_part_type
+    )
+    resolved_description = (
+        extract.description.strip() or description.strip() or prev_description
+    )
+    if charging_required is True:
+        resolved_charging = True
+    elif charging_required is False:
+        resolved_charging = bool(extract.charging_required)
+    else:
+        resolved_charging = bool(extract.charging_required or prev_charging)
+
+    extract = extract.model_copy(
+        update={
+            "part_type": resolved_part_type,
+            "description": resolved_description,
+            "charging_required": resolved_charging,
+        }
+    )
+
+    gated = gate_intake_extract(extract, policy)
+
+    for key, val_mm in gated.accepted_measurements.items():
+        u_mm = gated.accepted_uncertainties_mm.get(key)
+        eid = record_measurement_evidence(
+            conn,
+            predicate=key,
+            dependencies={
+                "template_hint": resolved_part_type or "unspecified",
+                "session_id": sid,
+                "turn": new_turn_count,
+            },
+            value_mm=val_mm,
+            uncertainty_mm=u_mm,
+            source=photo_source,
+            read_label=photo_read_label,
+        )
+        merged_measurements[key] = val_mm
+        if u_mm is not None:
+            merged_uncertainties[key] = u_mm
+        evidence_by_key[key] = eid
+
+    for key, val_mm in clean_answers.items():
+        u_mm = 0.2
+        eid = record_measurement_evidence(
+            conn,
+            predicate=key,
+            dependencies={
+                "template_hint": resolved_part_type or "unspecified",
+                "session_id": sid,
+                "turn": new_turn_count,
+            },
+            value_mm=val_mm,
+            uncertainty_mm=u_mm,
+            source="USER_MEASUREMENT",
+            read_label="session_followup",
+        )
+        merged_measurements[key] = val_mm
+        merged_uncertainties[key] = u_mm
+        evidence_by_key[key] = eid
+
+    evidence_ids = list(dict.fromkeys(evidence_by_key.values()))
+
+    merged_req = PartRequest(
+        description=resolved_description,
+        part_type=resolved_part_type,
+        measurements=dict(merged_measurements),
+        uncertainties_mm=dict(merged_uncertainties),
+        charging_required=resolved_charging,
+        evidence_ids=list(evidence_ids),
+    )
+    decision = route_request(merged_req, policy)
+
+    unsupported_id: str | None = None
+    if decision.should_log_unsupported:
+        unsupported_id = log_unsupported_request(
+            conn,
+            part_type=merged_req.part_type,
+            description=merged_req.description or "(no description)",
+            measurements=merged_req.measurements,
+            reason=decision.reason,
+        )
+
+    save_intake_session(
+        conn,
+        session_id=sid,
+        last_interaction_id=interaction_id,
+        model=resolved_model,
+        turn_count=new_turn_count,
+        part_type=resolved_part_type,
+        description=resolved_description,
+        charging_required=resolved_charging,
+        accepted_measurements=merged_measurements,
+        accepted_uncertainties_mm=merged_uncertainties,
+        evidence_ids=evidence_ids,
+        evidence_by_key=evidence_by_key,
+        last_route=decision.model_dump(mode="json"),
+    )
+
+    return IntakeSessionTurnResult(
+        session_id=sid,
+        turn_count=new_turn_count,
+        last_interaction_id=interaction_id,
+        extract=extract,
+        gated=gated,
+        merged_measurements=merged_measurements,
+        merged_uncertainties_mm=merged_uncertainties,
+        evidence_ids=evidence_ids,
+        evidence_by_key=evidence_by_key,
+        route_decision=decision,
+        unsupported_request_id=unsupported_id,
+    )
 
 
 def extract_from_photo(

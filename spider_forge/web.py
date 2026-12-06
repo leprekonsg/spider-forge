@@ -18,11 +18,12 @@ import uuid
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, ValidationError
 
 from spider_forge.config import (
     REPO_ROOT,
+    decide_model,
     default_printer_profile,
     extract_model,
     gemini_api_key,
@@ -35,6 +36,7 @@ from spider_forge.config import (
 )
 from spider_forge.db import (
     connect,
+    get_intake_session,
     get_part_build,
     get_print_trial,
     get_printer_profile,
@@ -45,18 +47,28 @@ from spider_forge.db import (
     paired_trial_report,
     record_measurement_evidence,
     record_print_trial,
+    save_intake_session,
     save_part_build,
     update_part_build_manifest,
     upsert_printer_profile,
 )
+from spider_forge.decision_gate import PhotoPreGateResult, run_photo_pre_gate
 from spider_forge.intake import (
     MAX_PHOTO_UPLOAD_BYTES,
     PhotoIntakeExtract,
     PhotoUploadError,
+    _redact_secrets,
+    advance_intake_session,
     extract_from_photo_bytes,
+    extract_intake_turn,
     gate_intake_extract,
 )
-from spider_forge.virtual_judge import judge_artifact
+from spider_forge.spec_lookup import (
+    SpecLookupResult,
+    lookup_manufacturer_specs,
+    record_manufacturer_specs,
+)
+from spider_forge.virtual_judge import judge_artifact, stream_judge_artifact
 from spider_forge.router import route_request
 from spider_forge.schemas import (
     ArtifactRole,
@@ -66,7 +78,9 @@ from spider_forge.schemas import (
     PartRequest,
     PrintTrialRecord,
     PrinterProfile,
+    RouteDecision,
     TrialVerdict,
+    VisualCritiqueNote,
     derive_trial_verdict,
     upgrade_manifest_dict,
 )
@@ -123,6 +137,18 @@ class IntakeWebRequest(BaseModel):
     replay_extract: PhotoIntakeExtract | None = None
     use_sample_replay: bool = False
     followup_answers: dict[str, float] = Field(default_factory=dict)
+    session_id: str | None = None
+    start_session: bool = False
+    hardware_query: str | None = None
+    enable_code_execution: bool = False
+    run_pre_gate: bool = False
+
+
+class SpecLookupRequest(BaseModel):
+    hardware_query: str
+    part_type: str | None = None
+    model: str | None = None
+    replay_payload: dict | None = None
 
 
 class PrinterProfileRequest(BaseModel):
@@ -192,7 +218,12 @@ def _allowed_files_for_manifest(manifest: BuildManifest, base_dir: Path) -> dict
             if art.gate_report.visual_critique is not None
             else None
         )
-        for raw_path in (art.stl_path, art.step_path, plate_path):
+        candidate_plate = (
+            str(Path(art.stl_path).with_name(f"{Path(art.stl_path).stem}_plate.png"))
+            if art.stl_path
+            else None
+        )
+        for raw_path in (art.stl_path, art.step_path, plate_path, candidate_plate):
             if not raw_path:
                 continue
             p = Path(raw_path).resolve()
@@ -302,6 +333,7 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
             "offline_replay": offline_replay(),
             "extract_model": extract_model(),
             "thinking_level": thinking_extract(),
+            "decide_model": decide_model(),
             "judge_model": judge_model(),
             "judge_thinking_level": thinking_judge(),
         }
@@ -409,24 +441,56 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
             }
         )
 
+    @app.post("/api/spec-lookup")
+    def api_spec_lookup(req: SpecLookupRequest):
+        try:
+            result = lookup_manufacturer_specs(
+                req.hardware_query,
+                part_type=req.part_type,
+                model=req.model,
+                replay_payload=req.replay_payload,
+            )
+        except (ValueError, RuntimeError, TypeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        conn = connect(db_path)
+        try:
+            evidence_by_key = record_manufacturer_specs(
+                conn,
+                result,
+                template_hint=(
+                    req.part_type.strip()
+                    if req.part_type and req.part_type.strip()
+                    else "unspecified"
+                ),
+            )
+        finally:
+            conn.close()
+
+        payload = result.model_dump(mode="json")
+        payload["evidence_by_key"] = evidence_by_key
+        payload["evidence_ids"] = list(evidence_by_key.values())
+        return JSONResponse(payload)
+
     @app.post("/api/intake")
     def api_photo_intake(req: IntakeWebRequest):
         policy = load_contract()
         source_kind = "USER_MEASUREMENT"
         read_label = "workbench_intake"
 
-        if req.replay_extract is not None:
-            extract = req.replay_extract
-            source_kind = "PHOTO_REPLAY"
-            read_label = "replay_fixture"
-        elif req.use_sample_replay:
-            if not SAMPLE_PHOTO_REPLAY_PATH.is_file():
-                raise HTTPException(status_code=404, detail="Sample photo replay fixture not found.")
-            raw = json.loads(SAMPLE_PHOTO_REPLAY_PATH.read_text(encoding="utf-8"))
-            extract = PhotoIntakeExtract.model_validate(raw)
-            source_kind = "PHOTO_REPLAY"
-            read_label = "sample_photo_replay"
-        elif req.image_base64 is not None:
+        clean_answers: dict[str, float] = {}
+        for k, v in req.followup_answers.items():
+            key = k.strip()
+            if not key or v <= 0:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Follow-up measurement '{k}' must be a positive number in mm.",
+                )
+            clean_answers[key] = float(v)
+
+        img_bytes: bytes | None = None
+        mime = req.image_mime_type or ""
+        if req.replay_extract is None and not req.use_sample_replay and req.image_base64 is not None:
             raw_b64 = req.image_base64.strip()
             if "," in raw_b64 and raw_b64.startswith("data:"):
                 raw_b64 = raw_b64.split(",", 1)[1]
@@ -439,111 +503,314 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
                 img_bytes = base64.b64decode(raw_b64, validate=True)
             except (binascii.Error, ValueError) as exc:
                 raise HTTPException(status_code=400, detail="Invalid base64 image payload.") from exc
-            mime = req.image_mime_type or ""
+
+        pre_gate: PhotoPreGateResult | None = None
+        if req.run_pre_gate and img_bytes is not None:
             try:
-                extract = extract_from_photo_bytes(
+                pre_gate = run_photo_pre_gate(
                     img_bytes,
                     mime,
-                    prompt=(
-                        f"Extract visible ruler-backed part dimensions and list obscured mating features. "
-                        f"User description: {req.description.strip() or 'unspecified'}"
-                    ),
+                    description=req.description.strip(),
                 )
             except PhotoUploadError as exc:
                 raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
             except (ValueError, RuntimeError) as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
-            source_kind = "PHOTO_INTAKE"
-            read_label = "gemini_photo_intake"
+            if pre_gate.should_block_out_of_scope:
+                blocked_decision = RouteDecision(
+                    outcome="OUT_OF_SCOPE",
+                    template_name=None,
+                    reason=(
+                        "Visual pre-gate flagged this part as safety-excluded or out of scope "
+                        f"(safety_excluded_p={pre_gate.safety_excluded_p:.2f})."
+                    ),
+                    should_log_unsupported=False,
+                )
+                empty_extract = PhotoIntakeExtract(
+                    part_type=None,
+                    description=req.description.strip(),
+                    charging_required=req.charging_required,
+                )
+                return JSONResponse(
+                    {
+                        "part_type": None,
+                        "description": req.description.strip(),
+                        "charging_required": req.charging_required,
+                        "extract": empty_extract.model_dump(mode="json"),
+                        "accepted_from_photo": {},
+                        "accepted_measurements": {},
+                        "accepted_uncertainties_mm": {},
+                        "rejected_from_photo": [],
+                        "rejected_candidates": [],
+                        "user_followup_answers": {},
+                        "followup_answers": {},
+                        "accepted_from_spec": {},
+                        "merged_measurements": {},
+                        "merged_uncertainties_mm": {},
+                        "evidence_ids": [],
+                        "evidence_by_key": {},
+                        "route_decision": blocked_decision.model_dump(mode="json"),
+                        "unsupported_request_id": None,
+                        "notes": "",
+                        "session_id": req.session_id,
+                        "turn_count": 0,
+                        "last_interaction_id": None,
+                        "pre_gate": pre_gate.model_dump(mode="json"),
+                        "spec_lookup": None,
+                    }
+                )
+
+        resolved_replay: PhotoIntakeExtract | None = None
+        if req.replay_extract is not None:
+            resolved_replay = req.replay_extract
+            source_kind = "PHOTO_REPLAY"
+            read_label = "replay_fixture"
+        elif req.use_sample_replay:
+            if not SAMPLE_PHOTO_REPLAY_PATH.is_file():
+                raise HTTPException(status_code=404, detail="Sample photo replay fixture not found.")
+            raw = json.loads(SAMPLE_PHOTO_REPLAY_PATH.read_text(encoding="utf-8"))
+            resolved_replay = PhotoIntakeExtract.model_validate(raw)
+            source_kind = "PHOTO_REPLAY"
+            read_label = "sample_photo_replay"
+
+        spec_lookup: SpecLookupResult | None = None
+        accepted_from_spec: dict[str, float] = {}
+        session_id: str | None = None
+        turn_count: int | None = None
+        last_interaction_id: str | None = None
+
+        if req.session_id is not None or req.start_session:
+            conn = connect(db_path)
+            try:
+                if req.session_id is not None:
+                    existing = get_intake_session(conn, req.session_id.strip())
+                    if existing is None:
+                        raise HTTPException(
+                            status_code=404,
+                            detail=f"Intake session '{req.session_id}' not found.",
+                        )
+                try:
+                    turn = advance_intake_session(
+                        conn,
+                        policy,
+                        session_id=req.session_id,
+                        image_bytes=img_bytes if resolved_replay is None else None,
+                        image_mime=mime if (img_bytes is not None and resolved_replay is None) else None,
+                        description=req.description,
+                        part_type=req.part_type,
+                        charging_required=True if req.charging_required else None,
+                        followup_answers=clean_answers,
+                        replay_extract=resolved_replay,
+                        enable_code_execution=req.enable_code_execution,
+                    )
+                except PhotoUploadError as exc:
+                    raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+                except (ValueError, RuntimeError) as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+                extract = turn.extract
+                gated = turn.gated
+                merged = dict(turn.merged_measurements)
+                merged_u = dict(turn.merged_uncertainties_mm)
+                evidence_by_key = dict(turn.evidence_by_key)
+                evidence_ids = list(turn.evidence_ids)
+                decision = turn.route_decision
+                unsupported_id = turn.unsupported_request_id
+                session_id = turn.session_id
+                turn_count = turn.turn_count
+                last_interaction_id = turn.last_interaction_id
+
+                if req.hardware_query and req.hardware_query.strip():
+                    try:
+                        spec_lookup = lookup_manufacturer_specs(
+                            req.hardware_query.strip(),
+                            part_type=extract.part_type or req.part_type,
+                        )
+                    except (ValueError, RuntimeError) as exc:
+                        raise HTTPException(status_code=400, detail=str(exc)) from exc
+                    spec_ev = record_manufacturer_specs(
+                        conn,
+                        spec_lookup,
+                        template_hint=extract.part_type or req.part_type or "unspecified",
+                    )
+                    for spec in spec_lookup.accepted_specs:
+                        accepted_from_spec[spec.key] = spec.value_mm
+                        if spec.key not in clean_answers and spec.key not in merged:
+                            merged[spec.key] = spec.value_mm
+                            merged_u[spec.key] = spec.uncertainty_mm
+                            evidence_by_key[spec.key] = spec_ev[spec.key]
+                    evidence_ids = list(dict.fromkeys(evidence_by_key.values()))
+                    merged_req = PartRequest(
+                        description=extract.description,
+                        part_type=extract.part_type,
+                        measurements=merged,
+                        uncertainties_mm=merged_u,
+                        charging_required=extract.charging_required,
+                        evidence_ids=evidence_ids,
+                    )
+                    decision = route_request(merged_req, policy)
+                    if decision.should_log_unsupported and unsupported_id is None:
+                        unsupported_id = log_unsupported_request(
+                            conn,
+                            part_type=merged_req.part_type,
+                            description=merged_req.description or "(no description)",
+                            measurements=merged_req.measurements,
+                            reason=decision.reason,
+                        )
+                    persisted = get_intake_session(conn, session_id)
+                    save_intake_session(
+                        conn,
+                        session_id=session_id,
+                        last_interaction_id=last_interaction_id,
+                        model=persisted["model"] if persisted else extract_model(),
+                        turn_count=turn_count,
+                        part_type=extract.part_type,
+                        description=extract.description,
+                        charging_required=extract.charging_required,
+                        accepted_measurements=merged,
+                        accepted_uncertainties_mm=merged_u,
+                        evidence_ids=evidence_ids,
+                        evidence_by_key=evidence_by_key,
+                        last_route=decision.model_dump(mode="json"),
+                    )
+            finally:
+                conn.close()
         else:
-            extract = PhotoIntakeExtract(
-                part_type=req.part_type.strip() if req.part_type else None,
-                description=req.description.strip(),
-                charging_required=req.charging_required,
-            )
-
-        # Allow explicit UI metadata overrides without inventing dimensions
-        if req.description.strip() and not extract.description.strip():
-            extract = extract.model_copy(update={"description": req.description.strip()})
-        if req.part_type and req.part_type.strip():
-            extract = extract.model_copy(update={"part_type": req.part_type.strip()})
-        if req.charging_required and not extract.charging_required:
-            extract = extract.model_copy(update={"charging_required": True})
-
-        gated = gate_intake_extract(extract, policy)
-        merged = dict(gated.accepted_measurements)
-        merged_u = dict(gated.accepted_uncertainties_mm)
-        clean_answers: dict[str, float] = {}
-        for k, v in req.followup_answers.items():
-            key = k.strip()
-            if not key or v <= 0:
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"Follow-up measurement '{k}' must be a positive number in mm.",
+            if resolved_replay is not None:
+                extract = resolved_replay
+            elif img_bytes is not None:
+                prompt_text = (
+                    f"Extract visible ruler-backed part dimensions and list obscured mating features. "
+                    f"User description: {req.description.strip() or 'unspecified'}"
                 )
-            clean_answers[key] = float(v)
-            merged[key] = float(v)
-            merged_u.setdefault(key, 0.2)
-
-        evidence_ids: list[str] = []
-        evidence_by_key: dict[str, str] = {}
-        unsupported_id: str | None = None
-        conn = connect(db_path)
-        try:
-            for k, val_mm in gated.accepted_measurements.items():
-                eid = record_measurement_evidence(
-                    conn,
-                    predicate=k,
-                    dependencies={"template_hint": extract.part_type or "unspecified"},
-                    value_mm=val_mm,
-                    uncertainty_mm=gated.accepted_uncertainties_mm.get(k),
-                    source=source_kind,
-                    read_label=read_label,
+                try:
+                    if req.enable_code_execution:
+                        extract, last_interaction_id = extract_intake_turn(
+                            image_bytes=img_bytes,
+                            mime_type=mime,
+                            prompt=prompt_text,
+                            enable_code_execution=True,
+                        )
+                    else:
+                        extract = extract_from_photo_bytes(
+                            img_bytes,
+                            mime,
+                            prompt=prompt_text,
+                        )
+                except PhotoUploadError as exc:
+                    raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+                except (ValueError, RuntimeError) as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from exc
+                source_kind = "PHOTO_INTAKE"
+                read_label = "gemini_photo_intake"
+            else:
+                extract = PhotoIntakeExtract(
+                    part_type=req.part_type.strip() if req.part_type else None,
+                    description=req.description.strip(),
+                    charging_required=req.charging_required,
                 )
-                evidence_ids.append(eid)
-                evidence_by_key[k] = eid
+
+            # Allow explicit UI metadata overrides without inventing dimensions
+            if req.description.strip() and not extract.description.strip():
+                extract = extract.model_copy(update={"description": req.description.strip()})
+            if req.part_type and req.part_type.strip():
+                extract = extract.model_copy(update={"part_type": req.part_type.strip()})
+            if req.charging_required and not extract.charging_required:
+                extract = extract.model_copy(update={"charging_required": True})
+
+            gated = gate_intake_extract(extract, policy)
+            merged = dict(gated.accepted_measurements)
+            merged_u = dict(gated.accepted_uncertainties_mm)
             for k, val_mm in clean_answers.items():
-                eid = record_measurement_evidence(
-                    conn,
-                    predicate=k,
-                    dependencies={"template_hint": extract.part_type or "unspecified"},
-                    value_mm=val_mm,
-                    uncertainty_mm=merged_u.get(k),
-                    source="USER_MEASUREMENT",
-                    read_label="workbench_followup",
-                )
-                evidence_ids.append(eid)
-                evidence_by_key[k] = eid
+                merged[k] = val_mm
+                merged_u.setdefault(k, 0.2)
 
-            merged_req = PartRequest(
-                description=extract.description,
-                part_type=extract.part_type,
-                measurements=merged,
-                uncertainties_mm=merged_u,
-                charging_required=extract.charging_required,
-                evidence_ids=evidence_ids,
-            )
-            decision = route_request(merged_req, policy)
-            if decision.should_log_unsupported:
-                unsupported_id = log_unsupported_request(
-                    conn,
-                    part_type=merged_req.part_type,
-                    description=merged_req.description or "(no description)",
-                    measurements=merged_req.measurements,
-                    reason=decision.reason,
+            if req.hardware_query and req.hardware_query.strip():
+                try:
+                    spec_lookup = lookup_manufacturer_specs(
+                        req.hardware_query.strip(),
+                        part_type=extract.part_type or req.part_type,
+                    )
+                except (ValueError, RuntimeError) as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+            evidence_ids = []
+            evidence_by_key = {}
+            unsupported_id = None
+            conn = connect(db_path)
+            try:
+                for k, val_mm in gated.accepted_measurements.items():
+                    eid = record_measurement_evidence(
+                        conn,
+                        predicate=k,
+                        dependencies={"template_hint": extract.part_type or "unspecified"},
+                        value_mm=val_mm,
+                        uncertainty_mm=gated.accepted_uncertainties_mm.get(k),
+                        source=source_kind,
+                        read_label=read_label,
+                    )
+                    evidence_ids.append(eid)
+                    evidence_by_key[k] = eid
+                if spec_lookup is not None:
+                    spec_ev = record_manufacturer_specs(
+                        conn,
+                        spec_lookup,
+                        template_hint=extract.part_type or "unspecified",
+                    )
+                    for spec in spec_lookup.accepted_specs:
+                        accepted_from_spec[spec.key] = spec.value_mm
+                        if spec.key not in clean_answers and spec.key not in merged:
+                            merged[spec.key] = spec.value_mm
+                            merged_u[spec.key] = spec.uncertainty_mm
+                            evidence_by_key[spec.key] = spec_ev[spec.key]
+                            evidence_ids.append(spec_ev[spec.key])
+                for k, val_mm in clean_answers.items():
+                    eid = record_measurement_evidence(
+                        conn,
+                        predicate=k,
+                        dependencies={"template_hint": extract.part_type or "unspecified"},
+                        value_mm=val_mm,
+                        uncertainty_mm=merged_u.get(k),
+                        source="USER_MEASUREMENT",
+                        read_label="workbench_followup",
+                    )
+                    evidence_ids.append(eid)
+                    evidence_by_key[k] = eid
+
+                merged_req = PartRequest(
+                    description=extract.description,
+                    part_type=extract.part_type,
+                    measurements=merged,
+                    uncertainties_mm=merged_u,
+                    charging_required=extract.charging_required,
+                    evidence_ids=evidence_ids,
                 )
-        finally:
-            conn.close()
+                decision = route_request(merged_req, policy)
+                if decision.should_log_unsupported:
+                    unsupported_id = log_unsupported_request(
+                        conn,
+                        part_type=merged_req.part_type,
+                        description=merged_req.description or "(no description)",
+                        measurements=merged_req.measurements,
+                        reason=decision.reason,
+                    )
+            finally:
+                conn.close()
 
         return JSONResponse(
             {
                 "part_type": extract.part_type,
                 "description": extract.description,
                 "charging_required": extract.charging_required,
+                "extract": extract.model_dump(mode="json"),
                 "accepted_from_photo": gated.accepted_measurements,
+                "accepted_measurements": gated.accepted_measurements,
                 "accepted_uncertainties_mm": gated.accepted_uncertainties_mm,
                 "rejected_from_photo": [r.model_dump(mode="json") for r in gated.rejected_candidates],
+                "rejected_candidates": [r.model_dump(mode="json") for r in gated.rejected_candidates],
                 "user_followup_answers": clean_answers,
+                "followup_answers": clean_answers,
+                "accepted_from_spec": accepted_from_spec,
                 "merged_measurements": merged,
                 "merged_uncertainties_mm": merged_u,
                 "evidence_ids": evidence_ids,
@@ -551,6 +818,11 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
                 "route_decision": decision.model_dump(mode="json"),
                 "unsupported_request_id": unsupported_id,
                 "notes": extract.notes,
+                "session_id": session_id,
+                "turn_count": turn_count,
+                "last_interaction_id": last_interaction_id,
+                "pre_gate": pre_gate.model_dump(mode="json") if pre_gate is not None else None,
+                "spec_lookup": spec_lookup.model_dump(mode="json") if spec_lookup is not None else None,
             }
         )
 
@@ -789,6 +1061,95 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
                 "critique": res.critique.model_dump(mode="json"),
                 "render_plate_url": judged_art.get("render_plate_url"),
             }
+        )
+
+    @app.post("/api/builds/{build_id}/judge/stream")
+    def api_judge_build_stream(build_id: str, req: JudgeBuildRequest):
+        if BUILD_ID_RE.fullmatch(build_id) is None:
+            raise HTTPException(status_code=400, detail="Invalid build_id format.")
+        conn = connect(db_path)
+        try:
+            manifest = get_part_build(conn, build_id)
+        finally:
+            conn.close()
+        if manifest is None:
+            raise HTTPException(status_code=404, detail="Build not found.")
+        if req.artifact_label:
+            target = next((a for a in manifest.artifacts if a.label == req.artifact_label), None)
+            if target is None:
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"Artifact '{req.artifact_label}' not found in build '{build_id}'.",
+                )
+        else:
+            if not manifest.artifacts:
+                raise HTTPException(status_code=400, detail="Build has no compiled artifacts.")
+            target = manifest.artifacts[0]
+
+        use_offline = req.offline or not gemini_api_key() or offline_replay()
+
+        def _event_stream():
+            try:
+                for ev in stream_judge_artifact(manifest, target, offline=use_offline):
+                    ev_name = ev.get("event")
+                    if ev_name == "plate_ready":
+                        plate_name = Path(ev["render_plate_path"]).name
+                        out = {
+                            **ev,
+                            "render_plate_url": f"/api/artifacts/{build_id}/{plate_name}",
+                        }
+                        yield f"data: {json.dumps(out)}\n\n"
+                    elif ev_name == "completed":
+                        critique = VisualCritiqueNote.model_validate(ev["result"]["critique"])
+                        c = connect(db_path)
+                        try:
+                            latest = get_part_build(c, build_id) or manifest
+                            updated_artifacts = [
+                                art.model_copy(
+                                    update={
+                                        "gate_report": art.gate_report.model_copy(
+                                            update={"visual_critique": critique}
+                                        )
+                                    }
+                                )
+                                if art.label == target.label
+                                else art
+                                for art in latest.artifacts
+                            ]
+                            updated_manifest = latest.model_copy(
+                                update={"artifacts": updated_artifacts}
+                            )
+                            update_part_build_manifest(c, updated_manifest)
+                            manifest_disk = Path(target.stl_path).parent / "manifest.json"
+                            if manifest_disk.parent.is_dir():
+                                manifest_disk.write_text(
+                                    updated_manifest.model_dump_json(indent=2), encoding="utf-8"
+                                )
+                        finally:
+                            c.close()
+
+                        serialized = _serialize_build_for_ui(updated_manifest, resolved_dir)
+                        judged_art = next(
+                            (a for a in serialized["artifacts"] if a["label"] == target.label),
+                            serialized["artifacts"][0],
+                        )
+                        out = {
+                            **ev,
+                            "build": serialized,
+                            "artifact_label": target.label,
+                            "critique": critique.model_dump(mode="json"),
+                            "render_plate_url": judged_art.get("render_plate_url"),
+                        }
+                        yield f"data: {json.dumps(out)}\n\n"
+                    else:
+                        yield f"data: {json.dumps(ev)}\n\n"
+            except Exception as exc:  # noqa: BLE001 - redact secrets before streaming error
+                yield f"data: {json.dumps({'event': 'error', 'detail': _redact_secrets(str(exc))})}\n\n"
+
+        return StreamingResponse(
+            _event_stream(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
 
     @app.get("/api/artifacts/{build_id}/{filename}")

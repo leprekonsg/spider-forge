@@ -119,6 +119,10 @@
 
         <div id="panel-intake" class="intake-panel hidden">
           <p class="helper-text">Upload a photo next to a millimeter ruler or run the offline replay fixture. Hidden mating features are refused rather than guessed.</p>
+          <div id="intake-session-bar" class="intake-session-bar hidden" aria-live="polite">
+            <span id="intake-session-badge" class="badge neutral"></span>
+            <button id="btn-intake-reset-session" type="button" class="btn tiny">Reset Session</button>
+          </div>
           <form id="form-intake" class="spec-form">
             <div class="input-row single-val">
               <label for="intake-description">Part description</label>
@@ -128,11 +132,20 @@
               <label for="intake-file">Ruler photo</label>
               <input id="intake-file" name="photo" type="file" accept="image/jpeg,image/png,image/webp">
             </div>
+            <div class="input-row single-val">
+              <label for="intake-hardware-query">Hardware model / datasheet query</label>
+              <input id="intake-hardware-query" name="hardware_query" type="text" placeholder="e.g. iPhone 15 Pro or Bourns PTD90">
+            </div>
+            <div class="checkbox-stack">
+              <label class="check-row"><input id="intake-code-exec" name="enable_code_execution" type="checkbox"> Ruler math (code_execution)</label>
+            </div>
             <div class="form-actions">
               <button id="btn-intake-replay" type="button" class="btn secondary">Sample Replay</button>
+              <button id="btn-spec-lookup" type="button" class="btn secondary">Lookup Datasheet</button>
               <button id="btn-intake-run" type="submit" class="btn primary">Inspect &amp; Route</button>
             </div>
           </form>
+          <div id="intake-spec-result" class="intake-result hidden"></div>
           <div id="intake-result" class="intake-result hidden"></div>
         </div>
 

@@ -4,6 +4,7 @@ Mirrors Compatibility Passport (`spec-pass`) env conventions:
   - GEMINI_API_KEY: sole source of the Gemini API key
   - MODEL_EXTRACT: optional photo-intake model override (defaults to `gemini-4-hydrogen`)
   - THINKING_EXTRACT: optional intake thinking level (`low|medium|high|xhigh`, default `low`)
+  - MODEL_DECIDE: optional Decisions API visual pre-gate model override (defaults to `gemini-decision-1`)
   - MODEL_JUDGE: optional Virtual Judge model override (defaults to `gemini-4-neon`)
   - THINKING_JUDGE: optional Virtual Judge thinking level (default `medium`)
   - OFFLINE_REPLAY=1: force offline replay with zero network calls
@@ -23,6 +24,7 @@ CONTRACT_PATH = REPO_ROOT / "contract.json"
 THINKING_LEVELS = ("low", "medium", "high", "xhigh")
 DEFAULT_EXTRACT_MODEL = "gemini-4-hydrogen"
 DEFAULT_THINKING_LEVEL = "low"
+DEFAULT_DECIDE_MODEL = "gemini-decision-1"
 DEFAULT_JUDGE_MODEL = "gemini-4-neon"
 DEFAULT_JUDGE_THINKING_LEVEL = "medium"
 
@@ -103,6 +105,17 @@ def thinking_extract() -> str:
     if level in THINKING_LEVELS:
         return level
     return DEFAULT_THINKING_LEVEL
+
+
+def decide_model() -> str:
+    override = (os.environ.get("MODEL_DECIDE") or "").strip()
+    if override:
+        return override
+    models = load_contract().get("models") or {}
+    gate = models.get("visual_gate") or {}
+    if isinstance(gate.get("model"), str) and gate["model"].strip():
+        return gate["model"].strip()
+    return DEFAULT_DECIDE_MODEL
 
 
 def judge_model() -> str:

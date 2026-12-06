@@ -19,8 +19,10 @@ from spider_forge.benchmark import (
 )
 from spider_forge.config import (
     default_printer_profile,
+    gemini_api_key,
     load_contract,
     maybe_load_local_env,
+    offline_replay,
 )
 from spider_forge.db import (
     connect,
@@ -35,7 +37,18 @@ from spider_forge.db import (
     save_part_build,
     update_part_build_manifest,
 )
-from spider_forge.intake import extract_from_photo, gate_intake_extract
+from spider_forge.intake import (
+    PhotoIntakeExtract,
+    _mime_for_image,
+    advance_intake_session,
+    extract_from_photo,
+    extract_intake_turn,
+    gate_intake_extract,
+)
+from spider_forge.spec_lookup import (
+    lookup_manufacturer_specs,
+    record_manufacturer_specs,
+)
 from spider_forge.virtual_judge import judge_artifact
 from spider_forge.passport_bridge import (
     cradle_shim_input_from_hydration,
@@ -334,82 +347,147 @@ def _cmd_intake_photo(args: argparse.Namespace) -> int:
     """Photo intake -> abstention gate -> optional user answers -> SQLite evidence -> build."""
     policy = load_contract()
     profile = default_printer_profile(policy)
-    try:
-        extract = extract_from_photo(
-            args.image or "replay_placeholder.jpg",
-            model=args.model,
-            thinking_level=args.thinking_level,
-            replay_path=args.replay,
-        )
-        gated = gate_intake_extract(extract, policy)
-        answers = _parse_answers(args.answer)
-    except (ValidationError, ValueError, RuntimeError, FileNotFoundError, OSError) as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
-        return 1
-
-    merged_measurements = dict(gated.accepted_measurements)
-    merged_uncertainties = dict(gated.accepted_uncertainties_mm)
-    for k, val in answers.items():
-        merged_measurements[k] = val
-        merged_uncertainties[k] = args.answer_uncertainty_mm
-
     db_path = (
         Path(args.db)
         if args.db
         else (Path(args.build_out_dir) / "forge.db" if args.build_out_dir else None)
     )
 
-    evidence_ids: list[str] = []
-    if db_path is not None:
-        conn = connect(db_path)
-        try:
-            for k, val in gated.accepted_measurements.items():
-                eid = record_measurement_evidence(
-                    conn,
-                    predicate=k,
-                    dependencies={"source_image": str(args.image or args.replay)},
-                    value_mm=val,
-                    uncertainty_mm=gated.accepted_uncertainties_mm.get(k),
-                    source="MODEL_PHOTO_READ",
-                    read_label="photo_intake",
-                )
-                evidence_ids.append(eid)
-            for k, val in answers.items():
-                eid = record_measurement_evidence(
-                    conn,
-                    predicate=k,
-                    dependencies={"origin": "followup_answer"},
-                    value_mm=val,
-                    uncertainty_mm=args.answer_uncertainty_mm,
-                    source="USER_MEASUREMENT",
-                    read_label="user_followup",
-                )
-                evidence_ids.append(eid)
-        finally:
-            conn.close()
+    session_id_out: str | None = None
+    turn_count_out: int | None = None
+    last_interaction_id_out: str | None = None
+    evidence_by_key_out: dict[str, str] = {}
 
-    req = PartRequest(
-        description=extract.description,
-        part_type=extract.part_type,
-        measurements=dict(merged_measurements),
-        uncertainties_mm=dict(merged_uncertainties),
-        charging_required=extract.charging_required,
-        evidence_ids=evidence_ids,
-    )
-    decision = route_request(req, policy)
-
-    if decision.should_log_unsupported and db_path is not None:
-        conn = connect(db_path)
+    if args.session_id:
+        if db_path is None:
+            print("ERROR: --session-id requires --db (or --build-out-dir).", file=sys.stderr)
+            return 1
         try:
-            log_unsupported_request(
-                conn,
-                part_type=req.part_type,
-                description=req.description,
-                measurements=req.measurements,
-                reason=decision.reason,
-            )
-        finally:
-            conn.close()
+            answers = _parse_answers(args.answer)
+            replay_extract = None
+            img_bytes = None
+            img_mime = None
+            if args.replay and (offline_replay() or not gemini_api_key() or not args.image):
+                raw = json.loads(Path(args.replay).read_text(encoding="utf-8"))
+                replay_extract = PhotoIntakeExtract.model_validate(raw)
+            elif args.image:
+                img_path = Path(args.image)
+                img_bytes = img_path.read_bytes()
+                img_mime = _mime_for_image(img_path)
+
+            conn = connect(db_path)
+            try:
+                turn = advance_intake_session(
+                    conn,
+                    policy,
+                    session_id=None if args.session_id == "new" else args.session_id,
+                    image_bytes=img_bytes,
+                    image_mime=img_mime,
+                    followup_answers=answers,
+                    replay_extract=replay_extract,
+                    enable_code_execution=bool(args.enable_code_execution),
+                    model=args.model,
+                    thinking_level=args.thinking_level,
+                )
+            finally:
+                conn.close()
+        except (ValidationError, ValueError, RuntimeError, FileNotFoundError, OSError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+
+        extract = turn.extract
+        gated = turn.gated
+        merged_measurements = dict(turn.merged_measurements)
+        merged_uncertainties = dict(turn.merged_uncertainties_mm)
+        evidence_ids = list(turn.evidence_ids)
+        evidence_by_key_out = dict(turn.evidence_by_key)
+        decision = turn.route_decision
+        session_id_out = turn.session_id
+        turn_count_out = turn.turn_count
+        last_interaction_id_out = turn.last_interaction_id
+    else:
+        try:
+            if args.enable_code_execution and args.image and not args.replay:
+                img_path = Path(args.image)
+                extract, last_interaction_id_out = extract_intake_turn(
+                    image_bytes=img_path.read_bytes(),
+                    mime_type=_mime_for_image(img_path),
+                    enable_code_execution=True,
+                    model=args.model,
+                    thinking_level=args.thinking_level,
+                )
+            else:
+                extract = extract_from_photo(
+                    args.image or "replay_placeholder.jpg",
+                    model=args.model,
+                    thinking_level=args.thinking_level,
+                    replay_path=args.replay,
+                )
+            gated = gate_intake_extract(extract, policy)
+            answers = _parse_answers(args.answer)
+        except (ValidationError, ValueError, RuntimeError, FileNotFoundError, OSError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+
+        merged_measurements = dict(gated.accepted_measurements)
+        merged_uncertainties = dict(gated.accepted_uncertainties_mm)
+        for k, val in answers.items():
+            merged_measurements[k] = val
+            merged_uncertainties[k] = args.answer_uncertainty_mm
+
+        evidence_ids = []
+        if db_path is not None:
+            conn = connect(db_path)
+            try:
+                for k, val in gated.accepted_measurements.items():
+                    eid = record_measurement_evidence(
+                        conn,
+                        predicate=k,
+                        dependencies={"source_image": str(args.image or args.replay)},
+                        value_mm=val,
+                        uncertainty_mm=gated.accepted_uncertainties_mm.get(k),
+                        source="MODEL_PHOTO_READ",
+                        read_label="photo_intake",
+                    )
+                    evidence_ids.append(eid)
+                    evidence_by_key_out[k] = eid
+                for k, val in answers.items():
+                    eid = record_measurement_evidence(
+                        conn,
+                        predicate=k,
+                        dependencies={"origin": "followup_answer"},
+                        value_mm=val,
+                        uncertainty_mm=args.answer_uncertainty_mm,
+                        source="USER_MEASUREMENT",
+                        read_label="user_followup",
+                    )
+                    evidence_ids.append(eid)
+                    evidence_by_key_out[k] = eid
+            finally:
+                conn.close()
+
+        req = PartRequest(
+            description=extract.description,
+            part_type=extract.part_type,
+            measurements=dict(merged_measurements),
+            uncertainties_mm=dict(merged_uncertainties),
+            charging_required=extract.charging_required,
+            evidence_ids=evidence_ids,
+        )
+        decision = route_request(req, policy)
+
+        if decision.should_log_unsupported and db_path is not None:
+            conn = connect(db_path)
+            try:
+                log_unsupported_request(
+                    conn,
+                    part_type=req.part_type,
+                    description=req.description,
+                    measurements=req.measurements,
+                    reason=decision.reason,
+                )
+            finally:
+                conn.close()
 
     payload: dict = {
         "accepted_from_photo": gated.accepted_measurements,
@@ -420,6 +498,11 @@ def _cmd_intake_photo(args: argparse.Namespace) -> int:
         "route_decision": decision.model_dump(),
         "build_manifest": None,
     }
+    if session_id_out is not None:
+        payload["session_id"] = session_id_out
+        payload["turn_count"] = turn_count_out
+        payload["last_interaction_id"] = last_interaction_id_out
+        payload["evidence_by_key"] = evidence_by_key_out
 
     if decision.outcome == "TEMPLATE_MATCH" and args.build_out_dir:
         try:
@@ -699,6 +782,36 @@ def _cmd_judge_build(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_lookup_spec(args: argparse.Namespace) -> int:
+    """Look up grounded manufacturer dimensions with verbatim quote & URL verification."""
+    try:
+        result = lookup_manufacturer_specs(
+            args.query,
+            part_type=args.part_type,
+            model=args.model,
+        )
+    except (ValueError, RuntimeError, OSError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    evidence_by_key: dict[str, str] = {}
+    if args.db:
+        conn = connect(args.db)
+        try:
+            evidence_by_key = record_manufacturer_specs(
+                conn,
+                result,
+                template_hint=args.part_type or "unspecified",
+            )
+        finally:
+            conn.close()
+
+    payload = result.model_dump(mode="json")
+    payload["evidence_by_key"] = evidence_by_key
+    print(json.dumps(payload, indent=2))
+    return 0
+
+
 def _cmd_serve(args: argparse.Namespace) -> int:
     import uvicorn
 
@@ -768,11 +881,31 @@ def build_parser() -> argparse.ArgumentParser:
     p_intake.add_argument("--answer-uncertainty-mm", type=float, default=0.2)
     p_intake.add_argument("--db", default=None, help="Optional SQLite DB to record evidence & builds")
     p_intake.add_argument(
+        "--session-id",
+        default=None,
+        help="Optional intake session ID to resume (or 'new' to start a persisted session; requires --db).",
+    )
+    p_intake.add_argument(
+        "--enable-code-execution",
+        action="store_true",
+        help="Enable Gemini Python code_execution for analog ruler pixel-to-mm math.",
+    )
+    p_intake.add_argument(
         "--build-out-dir",
         default=None,
         help="If route resolves to TEMPLATE_MATCH, export coupons into this directory.",
     )
     p_intake.set_defaults(func=_cmd_intake_photo)
+
+    p_spec = sub.add_parser(
+        "lookup-spec",
+        help="Look up grounded manufacturer dimensions with verbatim quote & URL verification",
+    )
+    p_spec.add_argument("--query", required=True, help="Hardware model or datasheet search query")
+    p_spec.add_argument("--part-type", default=None, help="Optional template hint (cradle_shim or d_shaft_knob)")
+    p_spec.add_argument("--db", default=None, help="Optional SQLite DB to record MANUFACTURER_SPEC evidence")
+    p_spec.add_argument("--model", default=None, help="Gemini model override (default: MODEL_EXTRACT)")
+    p_spec.set_defaults(func=_cmd_lookup_spec)
 
     p_plan = sub.add_parser("plan-shim", help="Compute signed clearance & coupon schedule for cradle_shim")
     _add_shim_measurement_flags(p_plan, required=True)

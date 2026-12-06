@@ -20,6 +20,7 @@ import base64
 import io
 import json
 import math
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Literal
 
@@ -118,6 +119,7 @@ class VirtualJudgeResult(BaseModel):
     render_plate_path: str
     assembly_report: VirtualAssemblyReport
     critique: VisualCritiqueNote
+    interaction_id: str | None = None
 
 
 # ---------------------------------------------------------------- helpers (fonts & palette)
@@ -816,7 +818,52 @@ def run_virtual_assembly_check(
 
 # ---------------------------------------------------------------- Gemini VLM judge
 
-def _call_gemini_judge(
+
+def _field(obj: object, name: str, default: object = None) -> object:
+    if isinstance(obj, dict):
+        return obj.get(name, default)
+    return getattr(obj, name, default)
+
+
+def _extract_thought_text(delta: object) -> str | None:
+    text = _field(delta, "text")
+    if isinstance(text, str) and text:
+        return text
+    content = _field(delta, "content")
+    if content is not None:
+        c_text = _field(content, "text")
+        if isinstance(c_text, str) and c_text:
+            return c_text
+        if isinstance(content, str) and content:
+            return content
+    return None
+
+
+def _extract_interaction_output_text(interaction: object) -> str | None:
+    if interaction is None:
+        return None
+    out = _field(interaction, "output_text")
+    if isinstance(out, str) and out.strip():
+        return out
+    steps = _field(interaction, "steps")
+    if isinstance(steps, list):
+        parts: list[str] = []
+        for step in steps:
+            if _field(step, "type") == "model_output":
+                content = _field(step, "content")
+                if isinstance(content, list):
+                    for item in content:
+                        if _field(item, "type") == "text":
+                            t = _field(item, "text")
+                            if isinstance(t, str) and t:
+                                parts.append(t)
+        joined = "".join(parts)
+        if joined.strip():
+            return joined
+    return None
+
+
+def _build_judge_input_blocks(
     plate_png: bytes,
     manifest: BuildManifest,
     artifact: ArtifactRecord,
@@ -824,25 +871,7 @@ def _call_gemini_judge(
     *,
     source_photo_bytes: bytes | None = None,
     source_photo_mime: str | None = None,
-    model: str | None = None,
-    thinking_level: str | None = None,
-) -> tuple[VirtualJudgeOutput, str]:
-    resolved_model = (model or "").strip() or judge_model()
-    resolved_thinking = (thinking_level or "").strip().lower() or thinking_judge()
-
-    try:
-        from google import genai
-    except ImportError as exc:
-        raise RuntimeError(
-            "Live Virtual Judge requires the unified `google-genai` SDK."
-        ) from exc
-
-    api_key = gemini_api_key()
-    if not api_key:
-        raise RuntimeError(
-            "Live Virtual Judge requires GEMINI_API_KEY (or run with --offline for deterministic checks only)."
-        )
-
+) -> list[dict]:
     brief = {
         "template_name": manifest.template_name,
         "artifact_label": artifact.label,
@@ -884,91 +913,32 @@ def _call_gemini_judge(
             "mime_type": norm_mime,
             "data": base64.b64encode(source_photo_bytes).decode("ascii"),
         })
-
-    client = genai.Client(api_key=api_key)
-    try:
-        interaction = client.interactions.create(
-            model=resolved_model,
-            system_instruction=VIRTUAL_JUDGE_SYSTEM_INSTRUCTION,
-            input=blocks,
-            store=True,
-            generation_config={"thinking_level": resolved_thinking},
-            response_format={
-                "type": "text",
-                "mime_type": "application/json",
-                "schema": VirtualJudgeOutput.model_json_schema(),
-            },
-            timeout=REQUEST_TIMEOUT_S,
-        )
-    except Exception as exc:  # noqa: BLE001 - redact any key-shaped token
-        status = getattr(exc, "status_code", None)
-        if status is None:
-            status = getattr(exc, "code", None)
-        if status == 429:
-            raise RuntimeError("Gemini Virtual Judge rate-limited (HTTP 429). Try again shortly.") from None
-        if isinstance(exc, TimeoutError) or any("Timeout" in c.__name__ for c in type(exc).__mro__):
-            raise RuntimeError(f"Gemini Virtual Judge timed out after {int(REQUEST_TIMEOUT_S)}s.") from None
-        detail = _redact_secrets(f"{type(exc).__name__}: {exc}")
-        raise RuntimeError(f"Gemini Virtual Judge failed ({detail}).") from None
-
-    status = getattr(interaction, "status", None)
-    if status not in (None, "completed"):
-        raise RuntimeError(f"Gemini Virtual Judge returned non-completed status={status!r}.")
-    output_text = getattr(interaction, "output_text", None)
-    if not isinstance(output_text, str) or not output_text.strip():
-        raise RuntimeError("Gemini Virtual Judge returned empty output.")
-    return VirtualJudgeOutput.model_validate_json(output_text), resolved_model
+    return blocks
 
 
-def judge_artifact(
+def _classify_judge_error(exc: Exception) -> RuntimeError:
+    status = getattr(exc, "status_code", None)
+    if status is None:
+        status = getattr(exc, "code", None)
+    if status == 429:
+        return RuntimeError("Gemini Virtual Judge rate-limited (HTTP 429). Try again shortly.")
+    if isinstance(exc, TimeoutError) or any("Timeout" in c.__name__ for c in type(exc).__mro__):
+        return RuntimeError(f"Gemini Virtual Judge timed out after {int(REQUEST_TIMEOUT_S)}s.")
+    detail = _redact_secrets(f"{type(exc).__name__}: {exc}")
+    return RuntimeError(f"Gemini Virtual Judge failed ({detail}).")
+
+
+def _assemble_judge_result(
+    *,
     manifest: BuildManifest,
     artifact: ArtifactRecord,
-    *,
-    source_photo_path: str | Path | None = None,
-    source_photo_bytes: bytes | None = None,
-    source_photo_mime: str | None = None,
-    offline: bool = False,
-    model: str | None = None,
-    thinking_level: str | None = None,
-    replay_verdict: VirtualJudgeOutput | None = None,
-    plate_out_path: str | Path | None = None,
+    target_plate: Path,
+    assembly: VirtualAssemblyReport,
+    vlm_out: VirtualJudgeOutput | None,
+    used_model: str | None,
+    interaction_id: str | None = None,
 ) -> VirtualJudgeResult:
-    """Run full printer-free Virtual Judge (render plate + assembly check + advisory VLM critique)."""
-    stl_path = Path(artifact.stl_path)
-    if not stl_path.is_file():
-        raise FileNotFoundError(f"Artifact STL file not found: {stl_path}")
-
-    plate_png = render_stl_plate(stl_path, manifest=manifest, artifact=artifact)
-    target_plate = (
-        Path(plate_out_path)
-        if plate_out_path is not None
-        else stl_path.with_name(f"{stl_path.stem}_plate.png")
-    )
-    target_plate.parent.mkdir(parents=True, exist_ok=True)
-    target_plate.write_bytes(plate_png)
-
-    assembly = run_virtual_assembly_check(stl_path, manifest, artifact)
     deterministic_ok = artifact.gate_report.passed and assembly.passed
-
-    if source_photo_path is not None and source_photo_bytes is None:
-        p = Path(source_photo_path)
-        source_photo_bytes = p.read_bytes()
-        source_photo_mime = _mime_for_image(p)
-
-    vlm_out: VirtualJudgeOutput | None = replay_verdict
-    used_model: str | None = "replay_judge" if replay_verdict is not None else None
-
-    if vlm_out is None and not offline and not offline_replay():
-        vlm_out, used_model = _call_gemini_judge(
-            plate_png,
-            manifest,
-            artifact,
-            assembly,
-            source_photo_bytes=source_photo_bytes,
-            source_photo_mime=source_photo_mime,
-            model=model,
-            thinking_level=thinking_level,
-        )
 
     if vlm_out is not None:
         rubric = {
@@ -1023,4 +993,332 @@ def judge_artifact(
         render_plate_path=str(target_plate),
         assembly_report=assembly,
         critique=critique,
+        interaction_id=interaction_id,
     )
+
+
+def _call_gemini_judge(
+    plate_png: bytes,
+    manifest: BuildManifest,
+    artifact: ArtifactRecord,
+    assembly: VirtualAssemblyReport,
+    *,
+    source_photo_bytes: bytes | None = None,
+    source_photo_mime: str | None = None,
+    model: str | None = None,
+    thinking_level: str | None = None,
+) -> tuple[VirtualJudgeOutput, str, str | None]:
+    resolved_model = (model or "").strip() or judge_model()
+    resolved_thinking = (thinking_level or "").strip().lower() or thinking_judge()
+
+    try:
+        from google import genai
+    except ImportError as exc:
+        raise RuntimeError(
+            "Live Virtual Judge requires the unified `google-genai` SDK."
+        ) from exc
+
+    api_key = gemini_api_key()
+    if not api_key:
+        raise RuntimeError(
+            "Live Virtual Judge requires GEMINI_API_KEY (or run with --offline for deterministic checks only)."
+        )
+
+    blocks = _build_judge_input_blocks(
+        plate_png,
+        manifest,
+        artifact,
+        assembly,
+        source_photo_bytes=source_photo_bytes,
+        source_photo_mime=source_photo_mime,
+    )
+
+    client = genai.Client(api_key=api_key)
+    try:
+        interaction = client.interactions.create(
+            model=resolved_model,
+            system_instruction=VIRTUAL_JUDGE_SYSTEM_INSTRUCTION,
+            input=blocks,
+            store=True,
+            generation_config={"thinking_level": resolved_thinking},
+            response_format={
+                "type": "text",
+                "mime_type": "application/json",
+                "schema": VirtualJudgeOutput.model_json_schema(),
+            },
+            timeout=REQUEST_TIMEOUT_S,
+        )
+    except Exception as exc:  # noqa: BLE001 - redact any key-shaped token
+        raise _classify_judge_error(exc) from None
+
+    status = getattr(interaction, "status", None)
+    if status not in (None, "completed"):
+        raise RuntimeError(f"Gemini Virtual Judge returned non-completed status={status!r}.")
+    output_text = _extract_interaction_output_text(interaction)
+    if not isinstance(output_text, str) or not output_text.strip():
+        raise RuntimeError("Gemini Virtual Judge returned empty output.")
+    interaction_id = getattr(interaction, "id", None)
+    if not isinstance(interaction_id, str) or not interaction_id.strip():
+        interaction_id = None
+    return VirtualJudgeOutput.model_validate_json(output_text), resolved_model, interaction_id
+
+
+def judge_artifact(
+    manifest: BuildManifest,
+    artifact: ArtifactRecord,
+    *,
+    source_photo_path: str | Path | None = None,
+    source_photo_bytes: bytes | None = None,
+    source_photo_mime: str | None = None,
+    offline: bool = False,
+    model: str | None = None,
+    thinking_level: str | None = None,
+    replay_verdict: VirtualJudgeOutput | None = None,
+    plate_out_path: str | Path | None = None,
+) -> VirtualJudgeResult:
+    """Run full printer-free Virtual Judge (render plate + assembly check + advisory VLM critique)."""
+    stl_path = Path(artifact.stl_path)
+    if not stl_path.is_file():
+        raise FileNotFoundError(f"Artifact STL file not found: {stl_path}")
+
+    plate_png = render_stl_plate(stl_path, manifest=manifest, artifact=artifact)
+    target_plate = (
+        Path(plate_out_path)
+        if plate_out_path is not None
+        else stl_path.with_name(f"{stl_path.stem}_plate.png")
+    )
+    target_plate.parent.mkdir(parents=True, exist_ok=True)
+    target_plate.write_bytes(plate_png)
+
+    assembly = run_virtual_assembly_check(stl_path, manifest, artifact)
+
+    if source_photo_path is not None and source_photo_bytes is None:
+        p = Path(source_photo_path)
+        source_photo_bytes = p.read_bytes()
+        source_photo_mime = _mime_for_image(p)
+
+    vlm_out: VirtualJudgeOutput | None = replay_verdict
+    used_model: str | None = "replay_judge" if replay_verdict is not None else None
+    interaction_id: str | None = None
+
+    if vlm_out is None and not offline and not offline_replay():
+        call_res = _call_gemini_judge(
+            plate_png,
+            manifest,
+            artifact,
+            assembly,
+            source_photo_bytes=source_photo_bytes,
+            source_photo_mime=source_photo_mime,
+            model=model,
+            thinking_level=thinking_level,
+        )
+        if len(call_res) == 3:
+            vlm_out, used_model, interaction_id = call_res
+        else:
+            vlm_out, used_model = call_res  # type: ignore[misc]
+
+    return _assemble_judge_result(
+        manifest=manifest,
+        artifact=artifact,
+        target_plate=target_plate,
+        assembly=assembly,
+        vlm_out=vlm_out,
+        used_model=used_model,
+        interaction_id=interaction_id,
+    )
+
+
+def stream_judge_artifact(
+    manifest: BuildManifest,
+    artifact: ArtifactRecord,
+    *,
+    source_photo_path: str | Path | None = None,
+    source_photo_bytes: bytes | None = None,
+    source_photo_mime: str | None = None,
+    offline: bool = False,
+    model: str | None = None,
+    thinking_level: str | None = None,
+    replay_verdict: VirtualJudgeOutput | None = None,
+    replay_events: Iterable | None = None,
+    plate_out_path: str | Path | None = None,
+) -> Iterator[dict]:
+    """Stream printer-free Virtual Judge events: plate_ready -> live VLM deltas -> completed."""
+    stl_path = Path(artifact.stl_path)
+    if not stl_path.is_file():
+        raise FileNotFoundError(f"Artifact STL file not found: {stl_path}")
+
+    # Step A (~100 ms): render 4-view plate + deterministic virtual assembly check
+    plate_png = render_stl_plate(stl_path, manifest=manifest, artifact=artifact)
+    target_plate = (
+        Path(plate_out_path)
+        if plate_out_path is not None
+        else stl_path.with_name(f"{stl_path.stem}_plate.png")
+    )
+    target_plate.parent.mkdir(parents=True, exist_ok=True)
+    target_plate.write_bytes(plate_png)
+
+    assembly = run_virtual_assembly_check(stl_path, manifest, artifact)
+    yield {
+        "event": "plate_ready",
+        "build_id": manifest.build_id,
+        "artifact_label": artifact.label,
+        "render_plate_path": str(target_plate),
+        "assembly_report": assembly.model_dump(mode="json"),
+    }
+
+    if source_photo_path is not None and source_photo_bytes is None:
+        p = Path(source_photo_path)
+        source_photo_bytes = p.read_bytes()
+        source_photo_mime = _mime_for_image(p)
+
+    resolved_model = (model or "").strip() or judge_model()
+    resolved_thinking = (thinking_level or "").strip().lower() or thinking_judge()
+
+    vlm_out: VirtualJudgeOutput | None = None
+    used_model: str | None = None
+    interaction_id: str | None = None
+
+    # Step B: stream Gemini Interactions SSE events (or iterate replay_events in tests)
+    event_stream: Iterable | None = None
+    if replay_events is not None and not offline:
+        event_stream = replay_events
+        used_model = resolved_model
+        yield {
+            "event": "status",
+            "message": f"Streaming {resolved_model} ({resolved_thinking}) visual rubric…",
+        }
+    elif replay_verdict is not None:
+        vlm_out = replay_verdict
+        used_model = "replay_judge"
+    elif not offline and not offline_replay():
+        try:
+            from google import genai
+        except ImportError as exc:
+            raise RuntimeError(
+                "Live Virtual Judge requires the unified `google-genai` SDK."
+            ) from exc
+
+        api_key = gemini_api_key()
+        if not api_key:
+            raise RuntimeError(
+                "Live Virtual Judge requires GEMINI_API_KEY (or run with --offline for deterministic checks only)."
+            )
+
+        blocks = _build_judge_input_blocks(
+            plate_png,
+            manifest,
+            artifact,
+            assembly,
+            source_photo_bytes=source_photo_bytes,
+            source_photo_mime=source_photo_mime,
+        )
+        yield {
+            "event": "status",
+            "message": f"Streaming {resolved_model} ({resolved_thinking}) visual rubric…",
+        }
+        client = genai.Client(api_key=api_key)
+        try:
+            event_stream = client.interactions.create(
+                model=resolved_model,
+                system_instruction=VIRTUAL_JUDGE_SYSTEM_INSTRUCTION,
+                input=blocks,
+                store=True,
+                stream=True,
+                generation_config={"thinking_level": resolved_thinking},
+                response_format={
+                    "type": "text",
+                    "mime_type": "application/json",
+                    "schema": VirtualJudgeOutput.model_json_schema(),
+                },
+                timeout=REQUEST_TIMEOUT_S,
+            )
+        except Exception as exc:  # noqa: BLE001 - redact any key-shaped token
+            raise _classify_judge_error(exc) from None
+        used_model = resolved_model
+
+    if event_stream is not None:
+        text_chunks: list[str] = []
+        completed_status: object = None
+        stream_iter = iter(event_stream)
+        while True:
+            try:
+                event = next(stream_iter)
+            except StopIteration:
+                break
+            except Exception as exc:  # noqa: BLE001 - redact any key-shaped token
+                raise _classify_judge_error(exc) from None
+
+            event_type = _field(event, "event_type")
+            if event_type == "interaction.created":
+                ix_obj = _field(event, "interaction")
+                ix_id = _field(ix_obj, "id")
+                if isinstance(ix_id, str) and ix_id.strip():
+                    interaction_id = ix_id.strip()
+            elif event_type == "step.delta":
+                delta = _field(event, "delta")
+                delta_type = _field(delta, "type")
+                if delta_type == "thought_summary":
+                    thought_text = _extract_thought_text(delta)
+                    if thought_text:
+                        yield {
+                            "event": "thought_delta",
+                            "text": _redact_secrets(thought_text),
+                        }
+                elif delta_type == "text":
+                    chunk = _field(delta, "text")
+                    if isinstance(chunk, str) and chunk:
+                        text_chunks.append(chunk)
+                        yield {
+                            "event": "text_delta",
+                            "chars": sum(len(c) for c in text_chunks),
+                        }
+            elif event_type == "interaction.completed":
+                ix_obj = _field(event, "interaction")
+                ix_id = _field(ix_obj, "id")
+                if isinstance(ix_id, str) and ix_id.strip():
+                    interaction_id = ix_id.strip()
+                completed_status = _field(ix_obj, "status")
+                if not text_chunks:
+                    fallback_text = _extract_interaction_output_text(ix_obj)
+                    if fallback_text:
+                        text_chunks.append(fallback_text)
+            elif event_type == "error":
+                err = _field(event, "error")
+                err_code = _field(err, "code")
+                err_msg = _field(err, "message")
+                if err_code == 429 or str(err_code) == "429":
+                    raise RuntimeError(
+                        "Gemini Virtual Judge rate-limited (HTTP 429). Try again shortly."
+                    )
+                detail = _redact_secrets(
+                    f"{err_code}: {err_msg}" if err_code else str(err_msg or "stream error")
+                )
+                raise RuntimeError(f"Gemini Virtual Judge failed ({detail}).")
+
+        if completed_status not in (None, "completed"):
+            raise RuntimeError(
+                f"Gemini Virtual Judge returned non-completed status={completed_status!r}."
+            )
+        output_text = "".join(text_chunks)
+        if not output_text.strip():
+            raise RuntimeError("Gemini Virtual Judge returned empty output.")
+        vlm_out = VirtualJudgeOutput.model_validate_json(output_text)
+
+    # Step C: assemble final VisualCritiqueNote + VirtualJudgeResult with deterministic hard invariant
+    final_result = _assemble_judge_result(
+        manifest=manifest,
+        artifact=artifact,
+        target_plate=target_plate,
+        assembly=assembly,
+        vlm_out=vlm_out,
+        used_model=used_model,
+        interaction_id=interaction_id,
+    )
+    yield {
+        "event": "completed",
+        "interaction_id": interaction_id,
+        "offline_used": bool(
+            offline or offline_replay() or (replay_verdict is not None and replay_events is None)
+        ),
+        "result": final_result.model_dump(mode="json"),
+    }

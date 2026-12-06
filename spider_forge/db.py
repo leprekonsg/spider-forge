@@ -9,6 +9,7 @@ Adds Spider Forge tables:
   - `part_builds`: template builds, manifests, clearance reports, gate verdicts
   - `print_trials`: separate records for `coupon` vs `full_part` physical trials
   - `unsupported_requests`: logged template misses to guide future templates
+  - `intake_sessions`: stateful multi-turn photo intake sessions (`previous_interaction_id`)
 """
 
 from __future__ import annotations
@@ -26,7 +27,7 @@ from spider_forge.schemas import (
     upgrade_manifest_dict,
 )
 
-CURRENT_DB_SCHEMA_VERSION = 2
+CURRENT_DB_SCHEMA_VERSION = 3
 
 PASSPORT_SCHEMA = """
 CREATE TABLE IF NOT EXISTS objects (
@@ -150,6 +151,41 @@ CREATE TABLE IF NOT EXISTS unsupported_requests (
     reason TEXT NOT NULL,
     logged_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
+CREATE TABLE IF NOT EXISTS intake_sessions (
+    id TEXT PRIMARY KEY,
+    last_interaction_id TEXT,
+    model TEXT,
+    turn_count INTEGER NOT NULL DEFAULT 0,
+    part_type TEXT,
+    description TEXT NOT NULL DEFAULT '',
+    charging_required INTEGER NOT NULL DEFAULT 0,
+    accepted_measurements_json TEXT NOT NULL DEFAULT '{}',
+    accepted_uncertainties_json TEXT NOT NULL DEFAULT '{}',
+    evidence_ids_json TEXT NOT NULL DEFAULT '[]',
+    evidence_by_key_json TEXT NOT NULL DEFAULT '{}',
+    last_route_json TEXT,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+"""
+
+INTAKE_SESSIONS_DDL = """
+CREATE TABLE IF NOT EXISTS intake_sessions (
+    id TEXT PRIMARY KEY,
+    last_interaction_id TEXT,
+    model TEXT,
+    turn_count INTEGER NOT NULL DEFAULT 0,
+    part_type TEXT,
+    description TEXT NOT NULL DEFAULT '',
+    charging_required INTEGER NOT NULL DEFAULT 0,
+    accepted_measurements_json TEXT NOT NULL DEFAULT '{}',
+    accepted_uncertainties_json TEXT NOT NULL DEFAULT '{}',
+    evidence_ids_json TEXT NOT NULL DEFAULT '[]',
+    evidence_by_key_json TEXT NOT NULL DEFAULT '{}',
+    last_route_json TEXT,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
 """
 
 
@@ -175,6 +211,18 @@ def _migrate(conn: sqlite3.Connection) -> None:
                     "ALTER TABLE print_trials ADD COLUMN verdict_override_reason TEXT NOT NULL DEFAULT ''"
                 )
 
+            conn.execute("PRAGMA user_version = 2")
+            conn.execute(
+                "INSERT INTO meta (k, v) VALUES ('forge_db_schema_version', ?) "
+                "ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+                (json.dumps(2),),
+            )
+        version = 2
+
+    # Migration 2 -> 3: stateful multi-turn photo intake sessions
+    if version < 3:
+        with conn:
+            conn.execute(INTAKE_SESSIONS_DDL)
             conn.execute(f"PRAGMA user_version = {CURRENT_DB_SCHEMA_VERSION}")
             conn.execute(
                 "INSERT INTO meta (k, v) VALUES ('forge_db_schema_version', ?) "
@@ -551,6 +599,98 @@ def list_unsupported_requests(conn: sqlite3.Connection, *, limit: int = 25) -> l
         }
         for r in rows
     ]
+
+
+def get_intake_session(conn: sqlite3.Connection, session_id: str) -> dict | None:
+    """Load a persisted multi-turn photo intake session by ID, or None if missing."""
+    row = conn.execute(
+        "SELECT id, last_interaction_id, model, turn_count, part_type, description, "
+        "charging_required, accepted_measurements_json, accepted_uncertainties_json, "
+        "evidence_ids_json, evidence_by_key_json, last_route_json, created_at, updated_at "
+        "FROM intake_sessions WHERE id = ?",
+        (session_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    return {
+        "id": row["id"],
+        "last_interaction_id": row["last_interaction_id"],
+        "model": row["model"],
+        "turn_count": int(row["turn_count"]),
+        "part_type": row["part_type"],
+        "description": row["description"],
+        "charging_required": bool(row["charging_required"]),
+        "accepted_measurements": {
+            str(k): float(v)
+            for k, v in json.loads(row["accepted_measurements_json"]).items()
+        },
+        "accepted_uncertainties_mm": {
+            str(k): float(v)
+            for k, v in json.loads(row["accepted_uncertainties_json"]).items()
+        },
+        "evidence_ids": [str(x) for x in json.loads(row["evidence_ids_json"])],
+        "evidence_by_key": {
+            str(k): str(v) for k, v in json.loads(row["evidence_by_key_json"]).items()
+        },
+        "last_route": json.loads(row["last_route_json"]) if row["last_route_json"] else None,
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+    }
+
+
+def save_intake_session(
+    conn: sqlite3.Connection,
+    *,
+    session_id: str,
+    last_interaction_id: str | None,
+    model: str | None,
+    turn_count: int,
+    part_type: str | None,
+    description: str,
+    charging_required: bool,
+    accepted_measurements: dict[str, float],
+    accepted_uncertainties_mm: dict[str, float],
+    evidence_ids: list[str],
+    evidence_by_key: dict[str, str],
+    last_route: dict | None,
+) -> str:
+    """Create or update a persisted multi-turn photo intake session."""
+    with conn:
+        conn.execute(
+            "INSERT INTO intake_sessions ("
+            "id, last_interaction_id, model, turn_count, part_type, description, "
+            "charging_required, accepted_measurements_json, accepted_uncertainties_json, "
+            "evidence_ids_json, evidence_by_key_json, last_route_json"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(id) DO UPDATE SET "
+            "last_interaction_id=excluded.last_interaction_id, "
+            "model=excluded.model, "
+            "turn_count=excluded.turn_count, "
+            "part_type=excluded.part_type, "
+            "description=excluded.description, "
+            "charging_required=excluded.charging_required, "
+            "accepted_measurements_json=excluded.accepted_measurements_json, "
+            "accepted_uncertainties_json=excluded.accepted_uncertainties_json, "
+            "evidence_ids_json=excluded.evidence_ids_json, "
+            "evidence_by_key_json=excluded.evidence_by_key_json, "
+            "last_route_json=excluded.last_route_json, "
+            "updated_at=CURRENT_TIMESTAMP",
+            (
+                session_id,
+                last_interaction_id,
+                model,
+                int(turn_count),
+                part_type,
+                description,
+                1 if charging_required else 0,
+                _dumps(accepted_measurements),
+                _dumps(accepted_uncertainties_mm),
+                _dumps(evidence_ids),
+                _dumps(evidence_by_key),
+                _dumps(last_route) if last_route is not None else None,
+            ),
+        )
+    return session_id
 
 
 def import_compatibility_passport(
