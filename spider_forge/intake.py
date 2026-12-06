@@ -493,6 +493,7 @@ class IntakeSessionTurnResult(BaseModel):
     merged_uncertainties_mm: dict[str, float] = Field(default_factory=dict)
     evidence_ids: list[str] = Field(default_factory=list)
     evidence_by_key: dict[str, str] = Field(default_factory=dict)
+    discrepancies: list[dict[str, Any]] = Field(default_factory=list)
     route_decision: RouteDecision
     unsupported_request_id: str | None = None
 
@@ -629,8 +630,65 @@ def advance_intake_session(
 
     gated = gate_intake_extract(extract, policy)
 
+    discrepancies: list[dict[str, Any]] = []
     for key, val_mm in gated.accepted_measurements.items():
         u_mm = gated.accepted_uncertainties_mm.get(key)
+        existing_eid = evidence_by_key.get(key)
+        existing_source: str | None = None
+        if existing_eid and key in merged_measurements:
+            row = conn.execute(
+                "SELECT source FROM evidence WHERE id = ?",
+                (existing_eid,),
+            ).fetchone()
+            if row is not None:
+                existing_source = str(row["source"])
+
+        if existing_source == "USER_MEASUREMENT":
+            if abs(val_mm - merged_measurements[key]) > 0.05:
+                conflict_eid = uuid.uuid4().hex
+                with conn:
+                    seq_row = conn.execute(
+                        "SELECT COALESCE(MAX(seq), 0) + 1 FROM evidence"
+                    ).fetchone()
+                    next_seq = int(seq_row[0])
+                    conn.execute(
+                        "INSERT INTO evidence (id, predicate, dependencies_json, value_json, unit, "
+                        "stated_uncertainty_mm, source, read_label, status, seq) "
+                        "VALUES (?, ?, ?, ?, 'mm', ?, ?, ?, 'CONFLICTING', ?)",
+                        (
+                            conflict_eid,
+                            key,
+                            json.dumps(
+                                {
+                                    "template_hint": resolved_part_type or "unspecified",
+                                    "session_id": sid,
+                                    "turn": new_turn_count,
+                                    "conflicts_with_evidence_id": existing_eid,
+                                },
+                                sort_keys=True,
+                                separators=(",", ":"),
+                            ),
+                            json.dumps(val_mm),
+                            u_mm,
+                            photo_source,
+                            photo_read_label,
+                            next_seq,
+                        ),
+                    )
+                discrepancies.append(
+                    {
+                        "key": key,
+                        "preserved_value_mm": merged_measurements[key],
+                        "preserved_source": "USER_MEASUREMENT",
+                        "preserved_evidence_id": existing_eid,
+                        "incoming_value_mm": val_mm,
+                        "incoming_source": photo_source,
+                        "incoming_evidence_id": conflict_eid,
+                        "resolution": "preserved_user_measurement",
+                    }
+                )
+            continue
+
         eid = record_measurement_evidence(
             conn,
             predicate=key,
@@ -716,6 +774,7 @@ def advance_intake_session(
         merged_uncertainties_mm=merged_uncertainties,
         evidence_ids=evidence_ids,
         evidence_by_key=evidence_by_key,
+        discrepancies=discrepancies,
         route_decision=decision,
         unsupported_request_id=unsupported_id,
     )

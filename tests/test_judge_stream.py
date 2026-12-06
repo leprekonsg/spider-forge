@@ -363,3 +363,41 @@ def test_live_sdk_streaming_and_sync_populate_interaction_id_and_lowercase_think
     assert sync_res.critique.verdict == "PASS"
     assert sync_res.critique.advisory_only is True
     assert captured_calls[1]["generation_config"] == {"thinking_level": "low"}
+
+
+def test_stream_judge_premature_eof_without_interaction_completed_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Premature EOF after valid JSON text delta (no interaction.completed) must raise and never yield completed."""
+    manifest, art = _build_test_shim(tmp_path)
+    monkeypatch.delenv("OFFLINE_REPLAY", raising=False)
+
+    payload_json = _sample_vlm_output("PASS").model_dump_json()
+    truncated_stream = [
+        SimpleNamespace(
+            event_type="interaction.created",
+            interaction=SimpleNamespace(id="ix_eof_1", status="in_progress"),
+        ),
+        SimpleNamespace(
+            event_type="step.delta",
+            delta=SimpleNamespace(type="text", text=payload_json),
+        ),
+        # Stream ends here with NO interaction.completed event!
+    ]
+
+    yielded: list[dict] = []
+    with pytest.raises(RuntimeError, match="premature EOF"):
+        for ev in stream_judge_artifact(manifest, art, replay_events=truncated_stream):
+            yielded.append(ev)
+
+    event_names = [e["event"] for e in yielded]
+    assert event_names == ["plate_ready", "status", "text_delta"]
+    assert "completed" not in event_names
+
+    # Empty stream (immediate EOF) must also raise and never emit completed
+    yielded_empty: list[dict] = []
+    with pytest.raises(RuntimeError, match="interaction\\.completed"):
+        for ev in stream_judge_artifact(manifest, art, replay_events=[]):
+            yielded_empty.append(ev)
+    assert [e["event"] for e in yielded_empty] == ["plate_ready", "status"]
+    assert "completed" not in [e["event"] for e in yielded_empty]

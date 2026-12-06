@@ -45,6 +45,14 @@ DEFAULT_SPEC_UNCERTAINTY_MM = 0.3
 CONFLICT_SPREAD_MM = 0.5
 
 _NUMBER_TOKEN_RE = re.compile(r"(?<![0-9.])(?:\d+(?:\.\d+)?|\.\d+)(?![0-9.])")
+_ADJACENT_UNIT_RE = re.compile(
+    r"^(?:\s*|-)"
+    r'(?:(?P<sym>"|″)|'
+    r"(?P<word>millimetres|millimeters|millimetre|millimeter|"
+    r"centimetres|centimeters|centimetre|centimeter|"
+    r"inches|inch|metres|meters|metre|meter|feet|foot|mil|mm|cm|in|ft|um|µm|m)(?![A-Za-z]))",
+    re.IGNORECASE,
+)
 _FENCED_JSON_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL | re.IGNORECASE)
 
 SPEC_LOOKUP_SYSTEM_INSTRUCTION = (
@@ -142,6 +150,27 @@ def _is_valid_http_url(url: str) -> bool:
     return parsed.scheme in ("http", "https") and bool(parsed.netloc)
 
 
+def _normalize_url(url: str) -> str:
+    """Normalize an HTTP(S) URL to lowercase scheme+host+path without trailing slash or fragment."""
+    parsed = urlparse(url.strip())
+    scheme = parsed.scheme.lower()
+    host = parsed.netloc.lower()
+    path = parsed.path.rstrip("/")
+    return f"{scheme}://{host}{path}"
+
+
+def _canonical_unit(unit: str) -> str | None:
+    """Map supported length unit aliases to canonical 'mm', 'cm', or 'in'."""
+    u = unit.strip().lower()
+    if u in ("mm", "millimeter", "millimeters", "millimetre", "millimetres"):
+        return "mm"
+    if u in ("cm", "centimeter", "centimeters", "centimetre", "centimetres"):
+        return "cm"
+    if u in ("in", "in.", "inch", "inches", '"', "″"):
+        return "in"
+    return None
+
+
 def _quote_contains_value(quote: str, value: float) -> bool:
     """Return True iff `quote` literally contains a numeric token equal to `value`."""
     try:
@@ -156,6 +185,134 @@ def _quote_contains_value(quote: str, value: float) -> bool:
         except InvalidOperation:
             continue
     return False
+
+
+def _check_quote_value_and_unit(
+    quote: str, value: float, expected_unit: str
+) -> str | None:
+    """Verify `quote` contains `value` adjacent to a unit matching `expected_unit`.
+
+    Returns `None` when verified, otherwise a deterministic rejection reason:
+      - `value_not_in_verbatim_quote`
+      - `unit_mismatch_in_verbatim_quote`
+      - `missing_unit_in_verbatim_quote`
+    """
+    expected_canon = _canonical_unit(expected_unit)
+    try:
+        target = Decimal(str(value))
+    except InvalidOperation:
+        return "value_not_in_verbatim_quote"
+
+    saw_value = False
+    saw_mismatched_unit = False
+    for match in _NUMBER_TOKEN_RE.finditer(quote):
+        token = match.group(0)
+        try:
+            if Decimal(token) != target:
+                continue
+        except InvalidOperation:
+            continue
+        saw_value = True
+        unit_match = _ADJACENT_UNIT_RE.match(quote[match.end() :])
+        if unit_match is None:
+            continue
+        unit_token = unit_match.group("sym") or unit_match.group("word") or ""
+        found_canon = _canonical_unit(unit_token)
+        if found_canon is not None and found_canon == expected_canon:
+            return None
+        saw_mismatched_unit = True
+
+    if not saw_value:
+        return "value_not_in_verbatim_quote"
+    if saw_mismatched_unit:
+        return "unit_mismatch_in_verbatim_quote"
+    return "missing_unit_in_verbatim_quote"
+
+
+def _field(obj: Any, name: str, default: Any = None) -> Any:
+    if isinstance(obj, dict):
+        return obj.get(name, default)
+    val = getattr(obj, name, None)
+    if val is not None:
+        return val
+    extra = getattr(obj, "model_extra", None)
+    if isinstance(extra, dict) and name in extra:
+        return extra[name]
+    return default
+
+
+def _coerce_retrieved_sources(raw_sources: Any) -> list[dict[str, str]]:
+    """Normalize a list of retrieved source entries into `[{'url': ..., 'text': ...}]`."""
+    if not isinstance(raw_sources, (list, tuple)):
+        return []
+    out: list[dict[str, str]] = []
+    for entry in raw_sources:
+        if isinstance(entry, str):
+            url = entry.strip()
+            text = ""
+        else:
+            url = str(_field(entry, "url") or "").strip()
+            text = str(_field(entry, "text") or "").strip()
+        if _is_valid_http_url(url):
+            out.append({"url": url, "text": text})
+    return out
+
+
+def _extract_retrieved_sources(interaction: Any) -> list[dict[str, str]]:
+    """Extract retrieved URLs and snippets defensively from `interaction.steps`."""
+    sources: list[dict[str, str]] = []
+    steps = _field(interaction, "steps")
+    if not isinstance(steps, (list, tuple)):
+        return sources
+
+    for step in steps:
+        step_type = str(_field(step, "type") or "").strip().lower()
+        if step_type in ("google_search_result", "url_context_result"):
+            if _field(step, "is_error"):
+                continue
+            results = _field(step, "result")
+            if results is None:
+                results = _field(step, "results")
+            if results is None:
+                continue
+            items = results if isinstance(results, (list, tuple)) else [results]
+            for item in items:
+                if step_type == "url_context_result":
+                    item_status = _field(item, "status")
+                    if item_status is not None and str(item_status).strip().lower() not in (
+                        "success",
+                        "ok",
+                        "url_retrieval_status_success",
+                    ):
+                        continue
+                url = (
+                    _field(item, "url")
+                    or _field(item, "retrieved_url")
+                    or _field(item, "uri")
+                    or _field(item, "link")
+                )
+                if not isinstance(url, str) or not _is_valid_http_url(url):
+                    continue
+                text_parts: list[str] = []
+                for attr in ("text", "content", "snippet", "rendered_content", "description"):
+                    val = _field(item, attr)
+                    if isinstance(val, str) and val.strip():
+                        text_parts.append(val.strip())
+                sources.append({"url": url.strip(), "text": "\n".join(text_parts)})
+        elif step_type == "model_output":
+            content = _field(step, "content")
+            if not isinstance(content, (list, tuple)):
+                continue
+            for block in content:
+                annotations = _field(block, "annotations")
+                if not isinstance(annotations, (list, tuple)):
+                    continue
+                for ann in annotations:
+                    if str(_field(ann, "type") or "").strip().lower() == "url_citation":
+                        url = _field(ann, "url")
+                        if isinstance(url, str) and _is_valid_http_url(url):
+                            sources.append({"url": url.strip(), "text": ""})
+    return sources
 
 
 def _rejection_record(raw: dict[str, Any], reason: str) -> dict[str, Any]:
@@ -174,6 +331,7 @@ def gate_spec_candidates(
     *,
     default_uncertainty_mm: float = DEFAULT_SPEC_UNCERTAINTY_MM,
     max_mm: float = MAX_SPEC_DIMENSION_MM,
+    retrieved_sources: list[dict[str, str]] | None = None,
 ) -> tuple[list[VerifiedSpecDimension], list[dict[str, Any]]]:
     """Deterministically validate candidate manufacturer dimensions.
 
@@ -182,10 +340,21 @@ def gate_spec_candidates(
       - `value_as_written` is a finite positive number
       - `unit_as_written` normalizes to a positive millimeter value `<= max_mm`
       - `source_url` starts with `https://` or `http://` with a valid host
-      - `verbatim_quote` is non-empty and literally contains the numeric
-        `value_as_written` token (rejecting unquoted/hallucinated conversions)
+      - `verbatim_quote` is non-empty, literally contains the numeric
+        `value_as_written` token, AND has an adjacent unit token agreeing with
+        `unit_as_written`
+      - when `retrieved_sources` is provided, `source_url` matches a retrieved
+        source URL and (when retrieved text is non-empty) the value or quote
+        appears in that retrieved source text
       - multiple candidates for the same key do not conflict (`> 0.5 mm` spread)
     """
+    source_texts_by_url: dict[str, list[str]] | None = None
+    if retrieved_sources is not None:
+        source_texts_by_url = {}
+        for src in _coerce_retrieved_sources(retrieved_sources):
+            norm_src_url = _normalize_url(src["url"])
+            source_texts_by_url.setdefault(norm_src_url, []).append(src.get("text", ""))
+
     per_key_valid: dict[str, list[VerifiedSpecDimension]] = {}
     rejected: list[dict[str, Any]] = []
 
@@ -232,9 +401,31 @@ def gate_spec_candidates(
         if not verbatim_quote:
             rejected.append(_rejection_record(raw, "missing_verbatim_quote"))
             continue
-        if not _quote_contains_value(verbatim_quote, val_float):
-            rejected.append(_rejection_record(raw, "value_not_in_verbatim_quote"))
+        quote_err = _check_quote_value_and_unit(verbatim_quote, val_float, unit)
+        if quote_err is not None:
+            rejected.append(_rejection_record(raw, quote_err))
             continue
+
+        if source_texts_by_url is not None:
+            norm_url = _normalize_url(source_url)
+            if norm_url not in source_texts_by_url:
+                rejected.append(_rejection_record(raw, "unverified_source_url"))
+                continue
+            non_empty_texts = [t for t in source_texts_by_url[norm_url] if t.strip()]
+            if non_empty_texts:
+                norm_quote = " ".join(verbatim_quote.lower().split())
+                grounded = any(
+                    norm_quote in " ".join(src_text.lower().split())
+                    or (
+                        _quote_contains_value(src_text, val_float)
+                        and _check_quote_value_and_unit(src_text, val_float, unit)
+                        != "unit_mismatch_in_verbatim_quote"
+                    )
+                    for src_text in non_empty_texts
+                )
+                if not grounded:
+                    rejected.append(_rejection_record(raw, "quote_not_in_retrieved_source"))
+                    continue
 
         raw_u = raw.get("uncertainty_mm")
         if (
@@ -336,7 +527,12 @@ def lookup_manufacturer_specs(
         raw_candidates = replay_payload.get("dimensions")
         if raw_candidates is None:
             raw_candidates = replay_payload.get("candidates") or []
-        accepted, rejected = gate_spec_candidates(raw_candidates)
+        retrieved_sources = _coerce_retrieved_sources(
+            replay_payload.get("retrieved_sources")
+        )
+        accepted, rejected = gate_spec_candidates(
+            raw_candidates, retrieved_sources=retrieved_sources
+        )
         return SpecLookupResult(
             hardware_query=query,
             interaction_id=replay_payload.get("interaction_id"),
@@ -426,7 +622,10 @@ def lookup_manufacturer_specs(
     if not isinstance(raw_candidates, list):
         raise RuntimeError("Gemini manufacturer spec lookup returned invalid dimensions list.")
 
-    accepted, rejected = gate_spec_candidates(raw_candidates)
+    retrieved_sources = _extract_retrieved_sources(interaction)
+    accepted, rejected = gate_spec_candidates(
+        raw_candidates, retrieved_sources=retrieved_sources
+    )
     return SpecLookupResult(
         hardware_query=query,
         interaction_id=getattr(interaction, "id", None),

@@ -410,6 +410,12 @@ def test_lookup_manufacturer_specs_replay_and_offline_guard(monkeypatch):
                     "source_url": "https://example.com/guess",
                 },
             ],
+            "retrieved_sources": [
+                {
+                    "url": "https://support.apple.com/en-us/121031",
+                    "text": "Depth: 8.25 mm (0.32 inch)",
+                }
+            ],
             "notes": "Official specs retrieved.",
         },
     )
@@ -458,6 +464,18 @@ def test_lookup_manufacturer_specs_live_interactions_mock_and_redaction(monkeypa
                 id="int_live_42",
                 status="completed",
                 output_text=json.dumps(payload),
+                steps=[
+                    SimpleNamespace(
+                        type="url_context_result",
+                        result=[
+                            SimpleNamespace(
+                                url="https://manufacturer.example.com/stove-knob",
+                                status="success",
+                                text="Specs: 6.0 mm D-shaft spindle.",
+                            )
+                        ],
+                    )
+                ],
             )
 
     class _FakeClient:
@@ -571,3 +589,216 @@ def test_record_manufacturer_specs_sqlite_provenance():
     )
     assert record_manufacturer_specs(conn, empty_lookup) == {}
     assert conn.execute("SELECT COUNT(*) FROM evidence").fetchone()[0] == 2
+
+
+def test_gate_spec_candidates_rejects_unit_mismatch_and_missing_unit_in_quote():
+    candidates = [
+        # REJECT: quote says inches while unit_as_written claims mm
+        {
+            "key": "device_thickness_mm",
+            "value_as_written": 2.0,
+            "unit_as_written": "mm",
+            "verbatim_quote": "Device thickness: 2 inches",
+            "source_url": "https://example.com/unresolvable-spec",
+        },
+        # REJECT: quote uses inch symbol '"' while unit_as_written claims mm
+        {
+            "key": "slot_width_mm",
+            "value_as_written": 2.0,
+            "unit_as_written": "mm",
+            "verbatim_quote": 'Slot width: 2"',
+            "source_url": "https://example.com/unresolvable-spec",
+        },
+        # REJECT: quote has no unit next to the number at all
+        {
+            "key": "insertion_depth_mm",
+            "value_as_written": 28.0,
+            "unit_as_written": "mm",
+            "verbatim_quote": "Insertion depth: 28",
+            "source_url": "https://example.com/no-unit",
+        },
+        # ACCEPT: quote unit ('inches') matches unit_as_written ('in') -> 50.8 mm
+        {
+            "key": "knob_outer_diameter_mm",
+            "value_as_written": 2.0,
+            "unit_as_written": "in",
+            "verbatim_quote": "Outer diameter: 2 inches",
+            "source_url": "https://example.com/knob-in",
+        },
+    ]
+
+    accepted, rejected = gate_spec_candidates(candidates)
+    assert [spec.key for spec in accepted] == ["knob_outer_diameter_mm"]
+    assert accepted[0].value_mm == pytest.approx(50.8)
+
+    reasons = {(r["key"], r["reason"]) for r in rejected}
+    assert ("device_thickness_mm", "unit_mismatch_in_verbatim_quote") in reasons
+    assert ("slot_width_mm", "unit_mismatch_in_verbatim_quote") in reasons
+    assert ("insertion_depth_mm", "missing_unit_in_verbatim_quote") in reasons
+
+
+def test_lookup_and_record_rejects_unverified_url_and_mismatched_retrieved_source(monkeypatch):
+    conn = connect(":memory:")
+    try:
+        # 1. Exact audit repro: "Device thickness: 2 inches" with unit_as_written="mm" and unresolvable URL
+        res_bad_unit = lookup_manufacturer_specs(
+            "Mystery Phone",
+            replay_payload={
+                "dimensions": [
+                    {
+                        "key": "device_thickness_mm",
+                        "value_as_written": 2.0,
+                        "unit_as_written": "mm",
+                        "verbatim_quote": "Device thickness: 2 inches",
+                        "source_url": "https://nonexistent.invalid/spec",
+                    }
+                ]
+            },
+        )
+        assert res_bad_unit.accepted_specs == []
+        assert res_bad_unit.rejected_specs[0]["reason"] == "unit_mismatch_in_verbatim_quote"
+        assert record_manufacturer_specs(conn, res_bad_unit) == {}
+
+        # 2. Valid unit/quote, but unretrieved/hallucinated URL (no retrieved_sources) -> rejected & NOT persisted
+        res_hallucinated = lookup_manufacturer_specs(
+            "Mystery Phone",
+            replay_payload={
+                "dimensions": [
+                    {
+                        "key": "device_thickness_mm",
+                        "value_as_written": 8.25,
+                        "unit_as_written": "mm",
+                        "verbatim_quote": "Device thickness: 8.25 mm",
+                        "source_url": "https://hallucinated.invalid/datasheet",
+                    }
+                ],
+                "retrieved_sources": [
+                    {
+                        "url": "https://support.apple.com/en-us/121031",
+                        "text": "Depth: 8.25 mm",
+                    }
+                ],
+            },
+        )
+        assert res_hallucinated.accepted_specs == []
+        assert res_hallucinated.rejected_specs[0]["reason"] == "unverified_source_url"
+        assert record_manufacturer_specs(conn, res_hallucinated) == {}
+
+        # 3. URL was retrieved, but retrieved text does NOT contain the claimed value/quote
+        res_not_in_source = lookup_manufacturer_specs(
+            "Mystery Phone",
+            replay_payload={
+                "dimensions": [
+                    {
+                        "key": "device_thickness_mm",
+                        "value_as_written": 9.99,
+                        "unit_as_written": "mm",
+                        "verbatim_quote": "Device thickness: 9.99 mm",
+                        "source_url": "https://support.apple.com/en-us/121031",
+                    }
+                ],
+                "retrieved_sources": [
+                    {
+                        "url": "https://support.apple.com/en-us/121031",
+                        "text": "Depth: 8.25 mm (0.32 inch)",
+                    }
+                ],
+            },
+        )
+        assert res_not_in_source.accepted_specs == []
+        assert res_not_in_source.rejected_specs[0]["reason"] == "quote_not_in_retrieved_source"
+        assert record_manufacturer_specs(conn, res_not_in_source) == {}
+
+        # None of the ungrounded/hallucinated specs were written to SQLite evidence
+        assert conn.execute("SELECT COUNT(*) FROM evidence").fetchone()[0] == 0
+
+        # 4. Normalized URL match (trailing slash + fragment stripped) with matching retrieved text -> accepted
+        res_ok = lookup_manufacturer_specs(
+            "iPhone 16 Pro",
+            replay_payload={
+                "dimensions": [
+                    {
+                        "key": "device_thickness_mm",
+                        "value_as_written": 8.25,
+                        "unit_as_written": "mm",
+                        "verbatim_quote": "Depth: 8.25 mm",
+                        "source_url": "https://support.apple.com/en-us/121031/#size",
+                    }
+                ],
+                "retrieved_sources": [
+                    {
+                        "url": "https://support.apple.com/en-us/121031",
+                        "text": "Size and Weight — Depth: 8.25 mm (0.32 inch)",
+                    }
+                ],
+            },
+        )
+        assert len(res_ok.accepted_specs) == 1
+        eids = record_manufacturer_specs(conn, res_ok, template_hint="cradle_shim")
+        assert "device_thickness_mm" in eids
+        assert conn.execute("SELECT COUNT(*) FROM evidence").fetchone()[0] == 1
+
+        # 5. Live interaction with failed url_context_result (status='error') must NOT verify URL,
+        #    while google_search_result snippet with matching URL + value verifies cleanly.
+        monkeypatch.delenv("OFFLINE_REPLAY", raising=False)
+        monkeypatch.setenv("GEMINI_API_KEY", "test-fake-spec-key")
+
+        class _LiveMockInteractions:
+            def create(self, **kwargs):
+                return SimpleNamespace(
+                    id="ix_live_grounding",
+                    status="completed",
+                    output_text=json.dumps(
+                        {
+                            "dimensions": [
+                                {
+                                    "key": "shaft_diameter_mm",
+                                    "value_as_written": 6.0,
+                                    "unit_as_written": "mm",
+                                    "verbatim_quote": "Shaft diameter: 6.0 mm",
+                                    "source_url": "https://bourns.example.com/pec11r",
+                                },
+                                {
+                                    "key": "shaft_length_mm",
+                                    "value_as_written": 15.0,
+                                    "unit_as_written": "mm",
+                                    "verbatim_quote": "Shaft length: 15.0 mm",
+                                    "source_url": "https://dead-link.example.com/404",
+                                },
+                            ]
+                        }
+                    ),
+                    steps=[
+                        SimpleNamespace(
+                            type="google_search_result",
+                            result=[
+                                {
+                                    "url": "https://bourns.example.com/pec11r/",
+                                    "snippet": "PEC11R datasheet: Shaft diameter: 6.0 mm flatted.",
+                                }
+                            ],
+                        ),
+                        SimpleNamespace(
+                            type="url_context_result",
+                            result=[
+                                SimpleNamespace(
+                                    url="https://dead-link.example.com/404",
+                                    status="error",
+                                )
+                            ],
+                        ),
+                    ],
+                )
+
+        class _LiveMockClient:
+            def __init__(self, *, api_key=None):
+                self.interactions = _LiveMockInteractions()
+
+        _install_fake_genai(monkeypatch, _LiveMockClient)
+        res_live = lookup_manufacturer_specs("Bourns PEC11R", part_type="d_shaft_knob")
+        assert [s.key for s in res_live.accepted_specs] == ["shaft_diameter_mm"]
+        assert len(res_live.rejected_specs) == 1
+        assert res_live.rejected_specs[0]["key"] == "shaft_length_mm"
+        assert res_live.rejected_specs[0]["reason"] == "unverified_source_url"
+    finally:
+        conn.close()

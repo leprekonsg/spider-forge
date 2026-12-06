@@ -2144,6 +2144,26 @@ function renderIntakeResult(result) {
     );
   }
 
+  const discrepancies = result.discrepancies || [];
+  if (discrepancies.length > 0) {
+    nodes.push(
+      el(
+        "div",
+        { className: "alert-stack" },
+        discrepancies.map((d) => {
+          const kept = Number(d.preserved_value_mm);
+          const incoming = Number(d.incoming_value_mm);
+          const keptStr = Number.isFinite(kept) ? `${kept.toFixed(2)} mm` : String(d.preserved_value_mm || "");
+          const incomingStr = Number.isFinite(incoming) ? `${incoming.toFixed(2)} mm` : String(d.incoming_value_mm || "");
+          return el("div", {
+            className: "notice warn",
+            text: `Measurement conflict on ${d.key}: kept direct measurement ${keptStr} (${d.preserved_source || "USER_MEASUREMENT"}) over conflicting photo reading ${incomingStr} (${d.incoming_source || "PHOTO_INTAKE"}).`,
+          });
+        })
+      )
+    );
+  }
+
   const acceptedEntries = Object.entries(result.accepted_from_photo || {});
   if (acceptedEntries.length > 0) {
     nodes.push(el("div", { className: "intake-subhead", text: `Accepted from photo (${acceptedEntries.length})` }));

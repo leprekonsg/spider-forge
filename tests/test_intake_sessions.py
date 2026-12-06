@@ -533,3 +533,101 @@ def test_advance_intake_session_logs_unsupported_geometry(tmp_path: Path):
         assert saved["last_route"]["outcome"] == "UNSUPPORTED_GEOMETRY"
     finally:
         conn.close()
+
+
+def test_advance_intake_session_preserves_user_measurement_over_later_photo_and_reports_discrepancy(
+    tmp_path: Path,
+):
+    """Turn 1 USER_MEASUREMENT must never be silently overwritten by a later photo turn."""
+    conn = connect(tmp_path / "forge.db")
+    try:
+        # Turn 1: operator enters usable_opening_mm = 20.0 (USER_MEASUREMENT)
+        t1 = advance_intake_session(
+            conn,
+            POLICY,
+            part_type="cradle_shim",
+            description="Desk cradle",
+            followup_answers={"usable_opening_mm": 20.0},
+        )
+        assert t1.turn_count == 1
+        assert t1.merged_measurements == {"usable_opening_mm": 20.0}
+        assert t1.merged_uncertainties_mm == {"usable_opening_mm": 0.2}
+        assert t1.discrepancies == []
+        user_eid = t1.evidence_by_key["usable_opening_mm"]
+
+        # Turn 2: later photo replay returns usable_opening_mm=17.0 and slot_width_mm=78.0
+        photo_turn2 = PhotoIntakeExtract(
+            part_type="cradle_shim",
+            description="Top-down cradle photo next to ruler",
+            dimensions=[
+                IntakeDimensionCandidate(
+                    key="usable_opening_mm",
+                    value_as_written=17.0,
+                    unit_as_written="mm",
+                    uncertainty_mm=0.5,
+                    visual_cue="17 mm ruler span",
+                ),
+                IntakeDimensionCandidate(
+                    key="slot_width_mm",
+                    value_as_written=78.0,
+                    unit_as_written="mm",
+                    uncertainty_mm=0.5,
+                    visual_cue="78 mm across slot",
+                ),
+            ],
+            obscured_features=["device_thickness_mm", "insertion_depth_mm"],
+        )
+        t2 = advance_intake_session(
+            conn,
+            POLICY,
+            session_id=t1.session_id,
+            replay_extract=photo_turn2,
+        )
+        assert t2.turn_count == 2
+        # Operator's 20.0 mm USER_MEASUREMENT is preserved; new slot_width_mm=78.0 is accepted
+        assert t2.merged_measurements == {
+            "usable_opening_mm": 20.0,
+            "slot_width_mm": 78.0,
+        }
+        assert t2.merged_uncertainties_mm["usable_opening_mm"] == pytest.approx(0.2)
+        assert t2.evidence_by_key["usable_opening_mm"] == user_eid
+        assert "slot_width_mm" in t2.evidence_by_key
+
+        # Discrepancy is surfaced clearly and conflicting photo reading is logged as CONFLICTING
+        assert len(t2.discrepancies) == 1
+        disc = t2.discrepancies[0]
+        assert disc["key"] == "usable_opening_mm"
+        assert disc["preserved_value_mm"] == pytest.approx(20.0)
+        assert disc["preserved_source"] == "USER_MEASUREMENT"
+        assert disc["preserved_evidence_id"] == user_eid
+        assert disc["incoming_value_mm"] == pytest.approx(17.0)
+        assert disc["incoming_source"] == "PHOTO_REPLAY"
+        assert disc["resolution"] == "preserved_user_measurement"
+
+        conflict_row = conn.execute(
+            "SELECT id, status, source, value_json FROM evidence "
+            "WHERE predicate = 'usable_opening_mm' AND status = 'CONFLICTING'"
+        ).fetchone()
+        assert conflict_row is not None
+        assert conflict_row["source"] == "PHOTO_REPLAY"
+        assert json.loads(conflict_row["value_json"]) == pytest.approx(17.0)
+        assert conflict_row["id"] not in t2.evidence_ids
+
+        # Persisted session also keeps 20.0 and user_eid
+        saved = get_intake_session(conn, t1.session_id)
+        assert saved is not None
+        assert saved["accepted_measurements"]["usable_opening_mm"] == pytest.approx(20.0)
+        assert saved["evidence_by_key"]["usable_opening_mm"] == user_eid
+
+        # Turn 3: explicit followup_answers still updates prior USER_MEASUREMENT as expected
+        t3 = advance_intake_session(
+            conn,
+            POLICY,
+            session_id=t1.session_id,
+            followup_answers={"usable_opening_mm": 19.5},
+        )
+        assert t3.merged_measurements["usable_opening_mm"] == pytest.approx(19.5)
+        assert t3.evidence_by_key["usable_opening_mm"] != user_eid
+        assert t3.discrepancies == []
+    finally:
+        conn.close()

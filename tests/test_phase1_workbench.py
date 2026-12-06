@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 from spider_forge import cli as sf_cli
 from spider_forge import web as sf_web
 from spider_forge.cli import main as cli_main
-from spider_forge.db import connect, get_part_build
+from spider_forge.db import connect, get_intake_session, get_part_build
 from spider_forge.decision_gate import PhotoPreGateResult
 from spider_forge.intake import IntakeDimensionCandidate, PhotoIntakeExtract
 from spider_forge.spec_lookup import SpecLookupResult, VerifiedSpecDimension
@@ -843,7 +843,20 @@ def test_browser_streaming_judge_stale_guard_error_state_and_session_turn_count(
                 session_id: "ses_test123456",
                 turn_count: 1,
                 route_decision: { outcome: "MISSING_EVIDENCE", template_name: "cradle_shim", reason: "Need more dims" },
+                discrepancies: [
+                  {
+                    key: "usable_opening_mm",
+                    preserved_value_mm: 20.0,
+                    preserved_source: "USER_MEASUREMENT",
+                    incoming_value_mm: 17.0,
+                    incoming_source: "PHOTO_REPLAY",
+                    resolution: "preserved_user_measurement",
+                  },
+                ],
               });
+              const discrepancyNotices = Array.from(
+                document.querySelectorAll("#intake-result .notice.warn")
+              ).map((n) => n.textContent);
               renderIntakeResult({
                 session_id: "ses_test123456",
                 turn_count: 0,
@@ -859,6 +872,7 @@ def test_browser_streaming_judge_stale_guard_error_state_and_session_turn_count(
                 afterStream2Complete,
                 afterStale1bError,
                 afterStream3Error,
+                discrepancyNotices,
                 sessionBadgeAfterBlock,
                 intakeResultAfterBlock,
               };
@@ -891,6 +905,13 @@ def test_browser_streaming_judge_stale_guard_error_state_and_session_turn_count(
                 out.afterStream3Error.btnDisabled === false &&
                 out.afterStream3Error.bannerText.includes("Simulated upstream 429 rate limit"),
               "Stream error left stuck badge or missing error log: " + JSON.stringify(out.afterStream3Error)
+            );
+            assert(
+              out.discrepancyNotices.length === 1 &&
+                out.discrepancyNotices[0].includes("usable_opening_mm") &&
+                out.discrepancyNotices[0].includes("20.00 mm") &&
+                out.discrepancyNotices[0].includes("17.00 mm"),
+              "Discrepancy notice missing or malformed: " + JSON.stringify(out.discrepancyNotices)
             );
             assert(
               out.sessionBadgeAfterBlock === "Session ses_test123456 · Turn 1" &&
@@ -936,3 +957,238 @@ def test_browser_streaming_judge_stale_guard_error_state_and_session_turn_count(
     finally:
         server.should_exit = True
         thread.join(timeout=5.0)
+
+
+def test_p2_failed_hardware_query_returns_400_with_zero_db_mutation(tmp_path: Path, monkeypatch):
+    """P2 regression: failed datasheet lookup must not commit a turn or orphan a new session."""
+    data_dir = tmp_path / "wb_atomic"
+    app = create_app(data_dir=data_dir)
+    client = TestClient(app)
+
+    def failing_lookup(hardware_query, *, part_type=None, model=None, replay_payload=None):
+        raise RuntimeError("Simulated datasheet lookup outage")
+
+    monkeypatch.setattr(sf_web, "lookup_manufacturer_specs", failing_lookup)
+
+    # Case 1: New session (start_session=True) + failing hardware_query -> 400 and zero DB rows
+    r_new_fail = client.post(
+        "/api/intake",
+        json={
+            "use_sample_replay": True,
+            "start_session": True,
+            "hardware_query": "Nonexistent Device 9000",
+        },
+    )
+    assert r_new_fail.status_code == 400
+    assert "Simulated datasheet lookup outage" in r_new_fail.json()["detail"]
+
+    conn = connect(data_dir / "forge.db")
+    try:
+        ses_count = conn.execute("SELECT COUNT(*) FROM intake_sessions").fetchone()[0]
+        ev_count = conn.execute("SELECT COUNT(*) FROM evidence").fetchone()[0]
+        assert ses_count == 0
+        assert ev_count == 0
+    finally:
+        conn.close()
+
+    # Case 2: Existing session Turn 1 succeeds, Turn 2 fails hardware_query -> zero mutation
+    r_t1 = client.post(
+        "/api/intake",
+        json={"use_sample_replay": True, "start_session": True},
+    )
+    assert r_t1.status_code == 200
+    d1 = r_t1.json()
+    ses_id = d1["session_id"]
+    assert d1["turn_count"] == 1
+    assert d1["merged_measurements"] == {"usable_opening_mm": 17.0, "slot_width_mm": 78.0}
+
+    conn = connect(data_dir / "forge.db")
+    try:
+        ev_count_after_t1 = conn.execute("SELECT COUNT(*) FROM evidence").fetchone()[0]
+    finally:
+        conn.close()
+
+    r_t2_fail = client.post(
+        "/api/intake",
+        json={
+            "session_id": ses_id,
+            "followup_answers": {"device_thickness_mm": 11.4},
+            "hardware_query": "Broken Datasheet Query",
+        },
+    )
+    assert r_t2_fail.status_code == 400
+
+    conn = connect(data_dir / "forge.db")
+    try:
+        persisted = get_intake_session(conn, ses_id)
+        assert persisted is not None
+        assert persisted["turn_count"] == 1
+        assert persisted["accepted_measurements"] == {
+            "usable_opening_mm": 17.0,
+            "slot_width_mm": 78.0,
+        }
+        assert conn.execute("SELECT COUNT(*) FROM evidence").fetchone()[0] == ev_count_after_t1
+    finally:
+        conn.close()
+
+    # Subsequent valid turn sees turn_count == 2 (not 3) and no leaked 11.4 from failed request
+    r_t2_ok = client.post(
+        "/api/intake",
+        json={
+            "session_id": ses_id,
+            "followup_answers": {"insertion_depth_mm": 28.0},
+        },
+    )
+    assert r_t2_ok.status_code == 200
+    d2 = r_t2_ok.json()
+    assert d2["turn_count"] == 2
+    assert "device_thickness_mm" not in d2["merged_measurements"]
+    assert d2["merged_measurements"]["insertion_depth_mm"] == 28.0
+
+
+def test_p1_api_intake_preserves_caliper_over_conflicting_photo_and_surfaces_discrepancies(
+    tmp_path: Path,
+):
+    """P1 regression: Turn 1 caliper USER_MEASUREMENT (20.0 mm) is preserved over Turn 2 photo (17.0 mm)."""
+    data_dir = tmp_path / "wb_discrepancy"
+    app = create_app(data_dir=data_dir)
+    client = TestClient(app)
+
+    # Turn 1: User enters direct caliper measurement for usable_opening_mm = 20.0 mm
+    r1 = client.post(
+        "/api/intake",
+        json={
+            "start_session": True,
+            "part_type": "cradle_shim",
+            "description": "desk phone cradle",
+            "followup_answers": {"usable_opening_mm": 20.0},
+        },
+    )
+    assert r1.status_code == 200
+    d1 = r1.json()
+    ses_id = d1["session_id"]
+    orig_eid = d1["evidence_by_key"]["usable_opening_mm"]
+    assert d1["merged_measurements"]["usable_opening_mm"] == 20.0
+    assert d1["discrepancies"] == []
+
+    # Turn 2: Photo replay proposes usable_opening_mm = 17.0 mm plus slot_width_mm = 78.0 mm
+    r2 = client.post(
+        "/api/intake",
+        json={
+            "session_id": ses_id,
+            "use_sample_replay": True,
+        },
+    )
+    assert r2.status_code == 200
+    d2 = r2.json()
+    assert d2["turn_count"] == 2
+    assert d2["merged_measurements"]["usable_opening_mm"] == 20.0
+    assert d2["merged_measurements"]["slot_width_mm"] == 78.0
+    assert d2["evidence_by_key"]["usable_opening_mm"] == orig_eid
+    assert len(d2["discrepancies"]) == 1
+    disc = d2["discrepancies"][0]
+    assert disc["key"] == "usable_opening_mm"
+    assert disc["preserved_value_mm"] == 20.0
+    assert disc["incoming_value_mm"] == 17.0
+    assert disc["preserved_evidence_id"] == orig_eid
+    assert disc["resolution"] == "preserved_user_measurement"
+
+    # Verify conflicting photo reading was logged with status='CONFLICTING' in SQLite
+    conn = connect(data_dir / "forge.db")
+    try:
+        row = conn.execute(
+            "SELECT status, value_json FROM evidence WHERE id = ?",
+            (disc["incoming_evidence_id"],),
+        ).fetchone()
+        assert row is not None
+        assert row["status"] == "CONFLICTING"
+        assert json.loads(row["value_json"]) == 17.0
+    finally:
+        conn.close()
+
+
+def test_p2_judge_stream_premature_eof_emits_error_and_does_not_persist_critique(
+    tmp_path: Path, monkeypatch
+):
+    """P2 regression: premature EOF without interaction.completed yields SSE error and leaves DB/manifest untouched."""
+    data_dir = tmp_path / "wb_eof"
+    app = create_app(data_dir=data_dir)
+    client = TestClient(app)
+
+    r_build = client.post(
+        "/api/build/shim",
+        json={
+            "usable_opening_mm": 17.0,
+            "opening_u_mm": 0.5,
+            "device_thickness_mm": 11.4,
+            "device_u_mm": 0.3,
+            "slot_width_mm": 78.0,
+            "slot_width_u_mm": 0.5,
+            "insertion_depth_mm": 28.0,
+            "insertion_depth_u_mm": 0.5,
+            "coupons_only": True,
+        },
+    )
+    assert r_build.status_code == 200
+    build = r_build.json()
+    build_id = build["build_id"]
+    target_label = build["artifacts"][0]["label"]
+    manifest_disk = Path(build["artifacts"][0]["stl_path"]).parent / "manifest.json"
+    manifest_before = manifest_disk.read_text(encoding="utf-8")
+
+    # Replay events that stream a full JSON text delta but drop BEFORE interaction.completed
+    verdict_json = VirtualJudgeOutput(
+        verdict="PASS",
+        intent_alignment={"status": "PASS", "note": "ok"},
+        feature_placement={"status": "PASS", "note": "ok"},
+        visual_clearance={"status": "PASS", "note": "ok"},
+        printability_orientation={"status": "PASS", "note": "ok"},
+        ergonomics_safety={"status": "PASS", "note": "ok"},
+        flags=[],
+        summary="Truncated stream should never persist.",
+        cannot_verify_without_printer=["printer variance"],
+    ).model_dump_json()
+
+    truncated_events = [
+        SimpleNamespace(event_type="interaction.created", interaction=SimpleNamespace(id="ix_eof_1")),
+        SimpleNamespace(
+            event_type="step.delta",
+            delta=SimpleNamespace(type="text", text=verdict_json),
+        ),
+    ]
+
+    real_stream = stream_judge_artifact
+
+    def truncated_stream(manifest, artifact, **kwargs):
+        yield from real_stream(
+            manifest,
+            artifact,
+            offline=False,
+            replay_events=truncated_events,
+        )
+
+    monkeypatch.setattr(sf_web, "stream_judge_artifact", truncated_stream)
+
+    r_stream = client.post(
+        f"/api/builds/{build_id}/judge/stream",
+        json={"artifact_label": target_label, "offline": False},
+    )
+    assert r_stream.status_code == 200
+    events = _parse_sse_events(r_stream.text)
+    event_names = [e["event"] for e in events]
+    assert "plate_ready" in event_names
+    assert "completed" not in event_names
+    assert event_names[-1] == "error"
+    assert "premature EOF" in events[-1]["detail"]
+
+    # Confirm SQLite and manifest.json were NOT updated with visual_critique
+    conn = connect(data_dir / "forge.db")
+    try:
+        stored = get_part_build(conn, build_id)
+        assert stored is not None
+        art = next(a for a in stored.artifacts if a.label == target_label)
+        assert art.gate_report.visual_critique is None
+    finally:
+        conn.close()
+
+    assert manifest_disk.read_text(encoding="utf-8") == manifest_before

@@ -562,6 +562,7 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
                         "merged_uncertainties_mm": {},
                         "evidence_ids": [],
                         "evidence_by_key": {},
+                        "discrepancies": [],
                         "route_decision": blocked_decision.model_dump(mode="json"),
                         "unsupported_request_id": None,
                         "notes": "",
@@ -595,8 +596,23 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
         session_id: str | None = None
         turn_count: int | None = None
         last_interaction_id: str | None = None
+        discrepancies: list[dict] = []
 
         if req.session_id is not None or req.start_session:
+            if req.hardware_query and req.hardware_query.strip():
+                lookup_part_type = (
+                    (req.part_type.strip() if req.part_type and req.part_type.strip() else None)
+                    or (existing_session["part_type"] if existing_session else None)
+                    or (resolved_replay.part_type if resolved_replay is not None else None)
+                )
+                try:
+                    spec_lookup = lookup_manufacturer_specs(
+                        req.hardware_query.strip(),
+                        part_type=lookup_part_type,
+                    )
+                except (ValueError, RuntimeError, TypeError) as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from exc
+
             conn = connect(db_path)
             try:
                 if req.session_id is not None:
@@ -631,20 +647,14 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
                 merged_u = dict(turn.merged_uncertainties_mm)
                 evidence_by_key = dict(turn.evidence_by_key)
                 evidence_ids = list(turn.evidence_ids)
+                discrepancies = list(turn.discrepancies)
                 decision = turn.route_decision
                 unsupported_id = turn.unsupported_request_id
                 session_id = turn.session_id
                 turn_count = turn.turn_count
                 last_interaction_id = turn.last_interaction_id
 
-                if req.hardware_query and req.hardware_query.strip():
-                    try:
-                        spec_lookup = lookup_manufacturer_specs(
-                            req.hardware_query.strip(),
-                            part_type=extract.part_type or req.part_type,
-                        )
-                    except (ValueError, RuntimeError) as exc:
-                        raise HTTPException(status_code=400, detail=str(exc)) from exc
+                if spec_lookup is not None:
                     spec_ev = record_manufacturer_specs(
                         conn,
                         spec_lookup,
@@ -748,7 +758,7 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
                         req.hardware_query.strip(),
                         part_type=extract.part_type or req.part_type,
                     )
-                except (ValueError, RuntimeError) as exc:
+                except (ValueError, RuntimeError, TypeError) as exc:
                     raise HTTPException(status_code=400, detail=str(exc)) from exc
 
             evidence_ids = []
@@ -832,6 +842,7 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
                 "merged_uncertainties_mm": merged_u,
                 "evidence_ids": evidence_ids,
                 "evidence_by_key": evidence_by_key,
+                "discrepancies": discrepancies,
                 "route_decision": decision.model_dump(mode="json"),
                 "unsupported_request_id": unsupported_id,
                 "notes": extract.notes,

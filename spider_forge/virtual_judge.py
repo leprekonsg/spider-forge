@@ -1239,6 +1239,7 @@ def stream_judge_artifact(
     if event_stream is not None:
         text_chunks: list[str] = []
         completed_status: object = None
+        saw_completed_event = False
         stream_iter = iter(event_stream)
         while True:
             try:
@@ -1273,6 +1274,7 @@ def stream_judge_artifact(
                             "chars": sum(len(c) for c in text_chunks),
                         }
             elif event_type == "interaction.completed":
+                saw_completed_event = True
                 ix_obj = _field(event, "interaction")
                 ix_id = _field(ix_obj, "id")
                 if isinstance(ix_id, str) and ix_id.strip():
@@ -1295,6 +1297,10 @@ def stream_judge_artifact(
                 )
                 raise RuntimeError(f"Gemini Virtual Judge failed ({detail}).")
 
+        if not saw_completed_event:
+            raise RuntimeError(
+                "Gemini Virtual Judge stream interrupted before interaction.completed (premature EOF; retry)."
+            )
         if completed_status not in (None, "completed"):
             raise RuntimeError(
                 f"Gemini Virtual Judge returned non-completed status={completed_status!r}."
