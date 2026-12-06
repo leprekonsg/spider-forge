@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 460 112" width="460" height="112" role="img" aria-label="Spider Forge — Verified Parametric CAD">
+  <title>Spider Forge — Verified Parametric CAD</title>
+  <!-- Precision metrology emblem (centered at 56,56) -->
+  <g transform="translate(12,12)">
+    <!-- Chamfered caliper badge -->
+    <polygon
+      points="12,0 76,0 88,12 88,76 76,88 12,88 0,76 0,12"
+      fill="#edf2fa"
+      stroke="#1d4ed8"
+      stroke-width="2.2"
+      stroke-linejoin="miter"
+    />
+    <!-- Corner datum ticks (Swiss metrology ruler marks) -->
+    <g stroke="#1d4ed8" stroke-width="1.3" stroke-linecap="square" opacity="0.55">
+      <line x1="22" y1="0" x2="22" y2="6" />
+      <line x1="33" y1="0" x2="33" y2="4" />
+      <line x1="44" y1="0" x2="44" y2="7" />
+      <line x1="55" y1="0" x2="55" y2="4" />
+      <line x1="66" y1="0" x2="66" y2="6" />
+      <line x1="0" y1="22" x2="6" y2="22" />
+      <line x1="0" y1="33" x2="4" y2="33" />
+      <line x1="0" y1="44" x2="7" y2="44" />
+      <line x1="0" y1="55" x2="4" y2="55" />
+      <line x1="0" y1="66" x2="6" y2="66" />
+    </g>
+
+    <!-- Geometric spider-web metrology reticle (8 articulated legs + calibration ring) -->
+    <g stroke="#1e40af" stroke-width="1.5" fill="none" stroke-linecap="round" stroke-linejoin="round" opacity="0.35">
+      <polygon points="44,17 63,25 71,44 63,63 44,71 25,63 17,44 25,25" />
+    </g>
+    <!-- 8 articulated spider/caliper legs -->
+    <g stroke="#181a1d" stroke-width="2.2" fill="none" stroke-linecap="round" stroke-linejoin="round">
+      <!-- Top-left pair -->
+      <polyline points="35,35 22,22 15,28" />
+      <polyline points="31,42 17,39 12,48" />
+      <!-- Bottom-left pair -->
+      <polyline points="31,49 18,56 15,66" />
+      <polyline points="36,56 26,69 22,76" />
+      <!-- Top-right pair -->
+      <polyline points="53,35 66,22 73,28" />
+      <polyline points="57,42 71,39 76,48" />
+      <!-- Bottom-right pair -->
+      <polyline points="57,49 70,56 73,66" />
+      <polyline points="52,56 62,69 66,76" />
+    </g>
+
+    <!-- Center parametric body: chamfered outer ring + D-bore datum -->
+    <circle cx="44" cy="44" r="15" fill="#ffffff" stroke="#1d4ed8" stroke-width="2.4" />
+    <!-- D-shaft bore profile (circle clipped by flat top chord) in Verified Emerald -->
+    <path
+      d="M 38.2,39.5 L 49.8,39.5 A 7.5,7.5 0 1,1 38.2,39.5 Z"
+      fill="#0f7b47"
+    />
+    <!-- Center datum crosshair -->
+    <circle cx="44" cy="45" r="1.8" fill="#ffffff" />
+  </g>
+
+  <!-- Wordmark -->
+  <g transform="translate(118, 0)">
+    <text
+      x="0"
+      y="56"
+      font-family="IBM Plex Sans, -apple-system, BlinkMacSystemFont, Segoe UI, Helvetica Neue, Arial, sans-serif"
+      font-size="34"
+      font-weight="700"
+      letter-spacing="-0.6"
+      fill="#181a1d"
+    >SPIDER <tspan fill="#1d4ed8">FORGE</tspan></text>
+
+    <!-- Calibrated hairline divider with verified emerald datum block -->
+    <rect x="0" y="68" width="12" height="3" fill="#0f7b47" />
+    <line x1="18" y1="69.5" x2="322" y2="69.5" stroke="#cfd6df" stroke-width="1.2" />
+
+    <!-- Monospace engineering subtitle -->
+    <text
+      x="0"
+      y="89"
+      font-family="IBM Plex Mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+      font-size="11.5"
+      font-weight="600"
+      letter-spacing="1.1"
+      fill="#56606d"
+    >VERIFIED PARAMETRIC CAD · EVIDENCE-FIRST</text>
+  </g>
+</svg>

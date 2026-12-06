@@ -1,6 +1,20 @@
-# Spider Forge
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/logo-light.svg">
+    <img alt="Spider Forge — Verified, evidence-first parametric CAD" src="docs/assets/logo-light.svg" width="460">
+  </picture>
+</p>
 
-**Verified, evidence-first parametric CAD for real physical fits.**
+<p align="center">
+  <strong>Verified, evidence-first parametric CAD for real physical fits.</strong>
+</p>
+
+<p align="center">
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/License-MIT-0f7b47.svg"></a>
+  <img alt="Python 3.12+" src="https://img.shields.io/badge/Python-3.12%2B-1d4ed8.svg">
+  <img alt="Offline-First CAD" src="https://img.shields.io/badge/CAD-Deterministic%20%26%20Offline--First-181a1d.svg">
+</p>
 
 Spider Forge applies the lessons from **Compatibility Passport** (*Zhun bo?*) and the evidence-ledger discipline of **Spider-Qwen** (`leprekonsg/spider-qwen`) to 3D-printed repair and adapter parts:
 
