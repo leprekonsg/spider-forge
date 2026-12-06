@@ -11,15 +11,21 @@ Spider Forge applies the lessons from **Compatibility Passport** (*Zhun bo?*) an
 - **Feature-level CAD validation + mesh gate.** Watertightness and bounding-box checks alone cannot catch a functionally wrong bore or blocked cable cutout. Every template checks its functional CAD features first, then verifies the exported mesh (`trimesh`) against a single reconciled wall-thickness rule in the active `PrinterProfile`.
 - **Distinct routing outcomes.** Template misses do not blindly trigger LLM Python execution. Requests resolve to `TEMPLATE_MATCH`, `MISSING_EVIDENCE`, `OUT_OF_SCOPE`, or `UNSUPPORTED_GEOMETRY` (logged to SQLite to guide future templates). Tier-2 code synthesis stays deferred until logged demand justifies it and an OS-enforced execution sandbox exists.
 
-## Current Scope (Weekend 1 + Weekend 2 Software Complete)
+## Current Scope (Phase 1 Complete)
 
-- **Shared SQLite Passport (`spider_forge/db.py`)**: Compatible with Compatibility Passport's `objects`, `evidence`, `configurations`, `listings`, and `meta` tables (with versioned `PRAGMA user_version` migrations), extended with `printer_profiles`, `part_builds`, `print_trials`, and `unsupported_requests`.
+- **Shared SQLite Passport (`spider_forge/db.py`, `spider_forge/passport_bridge.py`)**: Compatible with Compatibility Passport's `objects`, `evidence`, `configurations`, `listings`, and `meta` tables (versioned `PRAGMA user_version` migrations), extended with `printer_profiles`, `part_builds`, `print_trials`, `unsupported_requests`, and `intake_sessions`.
 - **Golden Template #1 — Cradle Spacer / Adapter Shim (`spider_forge/templates/cradle_shim.py`)**:
   - Signed external spacer clearance (`C = G - S`, thicker shim tightens fit) plus lateral width and insertion-depth uncertainty bounds, 45° lead-in chamfer, full-depth coupons, and `.stl` + `.step` + `manifest.json` export.
 - **Template #2 — D-Shaft Replacement Knob (`spider_forge/templates/d_shaft_knob.py`)**:
   - Opposite-sign internal D-bore clearance (`C = B - D_shaft`, larger bore loosens fit), full-depth `cap_down_bore_up` coupons, `.stl` + `.step` export, and 3D point-in-solid feature gates catching missing D-flats and wrong bore depths.
-- **Photo Intake Gate & Phase-0 Benchmark (`spider_forge/intake.py`, `spider_forge/benchmark.py`)**:
-  - Single-conversion (`value_as_written` + `unit_as_written`) abstention gate, offline replay (`OFFLINE_REPLAY=1`) + `gemini-4-hydrogen` live client, `intake-photo` end-to-end CLI, `eval-intake` benchmark scorer, and `trial-report` paired coupon-vs-full-part discrepancy summary.
+- **Phase 1 AI Pipeline (`spider_forge/decision_gate.py`, `spider_forge/spec_lookup.py`, `spider_forge/intake.py`)**:
+  - **Decisions pre-gate** (`gemini-decision-1`) blocking out-of-scope/safety-excluded photos before intake.
+  - **Grounded manufacturer spec lookup** (`google_search` + `url_context`) gated deterministically on literal quote/unit agreement (including compound tolerance, multi-axis, and header formats) and retrieved-source URL/snippet verification.
+  - **Stateful multi-turn photo intake sessions** (`previous_interaction_id` chaining on `gemini-4-hydrogen`), single-conversion (`value_as_written` + `unit_as_written`) abstention gate, atomic failure handling, and caliper-over-photo discrepancy preservation (`USER_MEASUREMENT` preserved, conflicting photo logged as `CONFLICTING`).
+- **Printer-Free Virtual Judge (`spider_forge/virtual_judge.py`)**:
+  - Fast local 4-view orthographic STL plate rendering (~32–57 ms) + deterministic virtual assembly clearance check, paired with SSE-streaming Gemini VLM critique (`gemini-4-neon`, medium thinking). Advisory-only by invariant: a `PASS` visual critique never overrides `COUPON_REQUIRED`, and deterministic failures downgrade `PASS`/`WARN` to `FAIL`.
+- **Local Workbench (`spider_forge/web.py`, `static/`)**:
+  - Local FastAPI + Three.js STL viewer on `127.0.0.1:8080` supporting stateful photo intake, grounded spec lookup, coupon building, trial promotion, and live-streaming Virtual Judge critique.
 
 ## Quickstart
 
@@ -31,6 +37,35 @@ uv pip install -r requirements.txt --require-hashes
 .venv/bin/pytest -q
 /usr/bin/python3 -I scripts/tree_check.py --tree
 ```
+
+> **Browser tests:** The two headless-Chrome workbench regression tests require Google Chrome/Chromium and Node.js and skip cleanly when either is absent.
+
+### Optional: Install the Pre-Commit Safety Hook
+
+```bash
+printf '#!/bin/sh\nexec /usr/bin/python3 -I scripts/tree_check.py\n' > .git/hooks/pre-commit
+chmod +x .git/hooks/pre-commit
+```
+
+### Environment Configuration (Live Gemini Calls)
+
+All core CAD, routing, tolerance, and replay workflows run 100% offline with zero API calls. To enable live Gemini intake, pre-gate, grounded spec lookup, or VLM Virtual Judge critique, create a local `.env` file (gitignored and blocked from commits by `scripts/tree_check.py`) and set `GEMINI_API_KEY`:
+
+```bash
+printf 'GEMINI_API_KEY=your-key-here\n' > .env
+```
+
+Supported environment variables (see `spider_forge/config.py`):
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `GEMINI_API_KEY` | *(unset)* | API key for live Gemini Interactions API calls |
+| `OFFLINE_REPLAY` | *(unset)* | Set to `1` to force offline replay with zero network calls |
+| `MODEL_EXTRACT` | `gemini-4-hydrogen` | Model for photo intake and spec lookup |
+| `THINKING_EXTRACT` | `low` | Thinking level for intake/spec lookup (`low\|medium\|high\|xhigh`) |
+| `MODEL_DECIDE` | `gemini-decision-1` | Model for visual Decisions pre-gate |
+| `MODEL_JUDGE` | `gemini-4-neon` | Model for Virtual Judge VLM rubric |
+| `THINKING_JUDGE` | `medium` | Thinking level for Virtual Judge |
 
 ### CLI Examples (Offline, Zero API Calls)
 
@@ -61,10 +96,21 @@ uv pip install -r requirements.txt --require-hashes
 .venv/bin/python -m spider_forge promote-coupon --db exports/forge.db \
   --trial-id <trial_id> --out-dir exports/demo_final_shim
 
-# 6. Launch the minimal local FastAPI + 3D STL Workbench (127.0.0.1:8080)
+# 6. Build a D-shaft replacement knob (internal D-bore clearance)
+.venv/bin/python -m spider_forge build-knob \
+  --shaft-diameter-mm 6.0 --shaft-diameter-u-mm 0.25 \
+  --shaft-flat-mm 4.5 --shaft-flat-u-mm 0.25 \
+  --shaft-length-mm 15.0 --knob-od-mm 28.0 --knob-height-mm 18.0 \
+  --coupons-only --out-dir exports/demo_knob --db exports/forge.db
+
+# 7. Run offline Virtual Judge (4-view render plate + deterministic assembly check)
+.venv/bin/python -m spider_forge judge-build --db exports/forge.db \
+  --build-id <build_id> --offline
+
+# 8. Launch the local FastAPI + 3D STL Workbench (127.0.0.1:8080)
 .venv/bin/python -m spider_forge serve --data-dir exports/workbench
 
-# 7. Capture & score Phase-0 paired-photo intake benchmark (offline replay or live Gemini)
+# 9. Capture & score Phase-0 paired-photo intake benchmark (offline replay or live Gemini)
 .venv/bin/python -m spider_forge batch-intake \
   --cases benchmarks/sample_intake_case.json \
   --replay benchmarks/sample_predictions_replay.json \
@@ -73,11 +119,15 @@ uv pip install -r requirements.txt --require-hashes
 
 ## Repository Layout
 
-- `spider_forge/`: deterministic core (`schemas.py`, `router.py`, `tolerance.py`, `db.py`, `cad_gate.py`, `cli.py`, `templates/cradle_shim.py`).
+- `spider_forge/`:
+  - Deterministic core: `schemas.py`, `router.py`, `tolerance.py`, `cad_gate.py`, `db.py`, `config.py`, `passport_bridge.py`, `cli.py`.
+  - Parametric templates: `templates/cradle_shim.py`, `templates/d_shaft_knob.py`.
+  - Phase 1 AI & judge modules: `decision_gate.py`, `spec_lookup.py`, `intake.py`, `virtual_judge.py`, `benchmark.py`.
+  - Local workbench API: `web.py` + `static/` (`index.html`, `app.js`, `style.css`).
 - `contract.json`: frozen policy defaults (printer profile, clearance targets, out-of-scope rules, question copy).
 - `docs/`: reconciled [PLAN.md](docs/PLAN.md), [architecture.md](docs/architecture.md), and ADRs under `docs/adr/`.
 - `benchmarks/`: Phase-0 labeled multimodal intake benchmark protocol and fixtures.
-- `scripts/tree_check.py`: safety check run by `.git/hooks/pre-commit` and manually via `--tree`.
-- `tests/`: parametrised pytest suite covering routing, signed clearance math, SQLite passport compatibility, cradle shim geometry + gate, and safety invariants.
+- `scripts/tree_check.py`: commit/tree safety check run by `.git/hooks/pre-commit` and manually via `--tree`.
+- `tests/`: pytest suite covering routing, signed clearance math, SQLite passport compatibility, CAD templates + gates, Phase 1 intake/spec/pre-gate/streaming judge, end-to-end evaluation, and headless-Chrome workbench regressions.
 
 MIT License.
