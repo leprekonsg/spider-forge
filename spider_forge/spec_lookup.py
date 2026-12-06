@@ -45,12 +45,23 @@ DEFAULT_SPEC_UNCERTAINTY_MM = 0.3
 CONFLICT_SPREAD_MM = 0.5
 
 _NUMBER_TOKEN_RE = re.compile(r"(?<![0-9.])(?:\d+(?:\.\d+)?|\.\d+)(?![0-9.])")
-_ADJACENT_UNIT_RE = re.compile(
-    r"^(?:\s*|-)"
+_UNIT_CORE = (
     r'(?:(?P<sym>"|″)|'
     r"(?P<word>millimetres|millimeters|millimetre|millimeter|"
     r"centimetres|centimeters|centimetre|centimeter|"
-    r"inches|inch|metres|meters|metre|meter|feet|foot|mil|mm|cm|in|ft|um|µm|m)(?![A-Za-z]))",
+    r"inches|inch|metres|meters|metre|meter|feet|foot|mil|mm|cm|in|ft|um|µm|m)(?![A-Za-z]))"
+)
+_ADJACENT_UNIT_RE = re.compile(r"^(?:\s*|-)" + _UNIT_CORE, re.IGNORECASE)
+_COMPOUND_SUFFIX_UNIT_RE = re.compile(
+    r"^(?:"
+    r"(?:\s*(?:±|\+/-)\s*(?:\d+(?:\.\d+)?|\.\d+))"
+    r"|(?:\s*\+\s*(?:\d+(?:\.\d+)?|\.\d+)\s*/\s*-\s*(?:\d+(?:\.\d+)?|\.\d+))"
+    r"|(?:\s*[x×*]\s*(?:\d+(?:\.\d+)?|\.\d+))+"
+    r")(?:\s*|-)" + _UNIT_CORE,
+    re.IGNORECASE,
+)
+_HEADER_UNIT_RE = re.compile(
+    r"[\(\[]\s*" + _UNIT_CORE + r"\s*[\)\]]\s*[:=]?[^0-9]*$",
     re.IGNORECASE,
 )
 _FENCED_JSON_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL | re.IGNORECASE)
@@ -213,7 +224,12 @@ def _check_quote_value_and_unit(
         except InvalidOperation:
             continue
         saw_value = True
-        unit_match = _ADJACENT_UNIT_RE.match(quote[match.end() :])
+        trailing = quote[match.end() :]
+        unit_match = _ADJACENT_UNIT_RE.match(trailing)
+        if unit_match is None:
+            unit_match = _COMPOUND_SUFFIX_UNIT_RE.match(trailing)
+        if unit_match is None:
+            unit_match = _HEADER_UNIT_RE.search(quote[: match.start()])
         if unit_match is None:
             continue
         unit_token = unit_match.group("sym") or unit_match.group("word") or ""

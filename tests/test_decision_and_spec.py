@@ -802,3 +802,76 @@ def test_lookup_and_record_rejects_unverified_url_and_mismatched_retrieved_sourc
         assert res_live.rejected_specs[0]["reason"] == "unverified_source_url"
     finally:
         conn.close()
+
+
+def test_spec_gate_compound_datasheet_units_accept_matching_and_reject_mismatched():
+    """Tolerance expressions, multi-axis dimensions, and parenthesized headers work fail-closed."""
+    accepted, rejected = gate_spec_candidates(
+        [
+            {
+                "key": "shaft_diameter_mm",
+                "value_as_written": 6.0,
+                "unit_as_written": "mm",
+                "verbatim_quote": "Shaft diameter: 6.0 ± 0.1 mm",
+                "source_url": "https://bourns.example.com/ptd90",
+            },
+            {
+                "key": "device_thickness_mm",
+                "value_as_written": 11.4,
+                "unit_as_written": "mm",
+                "verbatim_quote": "Dimensions: 11.4 × 78.0 × 150.0 mm",
+                "source_url": "https://specs.example.com/phone",
+            },
+            {
+                "key": "insertion_depth_mm",
+                "value_as_written": 28.0,
+                "unit_as_written": "mm",
+                "verbatim_quote": "Insertion depth (mm): 28.0",
+                "source_url": "https://specs.example.com/cradle",
+            },
+            # Compound tolerance with wrong unit -> MUST reject
+            {
+                "key": "bad_tolerance",
+                "value_as_written": 6.0,
+                "unit_as_written": "mm",
+                "verbatim_quote": "Shaft diameter: 6.0 ± 0.1 inches",
+                "source_url": "https://bourns.example.com/ptd90",
+            },
+            # Multi-axis with wrong unit -> MUST reject
+            {
+                "key": "bad_multiaxis",
+                "value_as_written": 2.0,
+                "unit_as_written": "mm",
+                "verbatim_quote": "Dimensions: 2.0 x 3.0 inches",
+                "source_url": "https://specs.example.com/phone",
+            },
+            # Inline wrong unit before x mm -> MUST reject (adjacent unit wins)
+            {
+                "key": "bad_mixed_axis",
+                "value_as_written": 2.0,
+                "unit_as_written": "mm",
+                "verbatim_quote": "Dimensions: 2.0 inches x 78.0 mm",
+                "source_url": "https://specs.example.com/phone",
+            },
+            # Header unit mismatch -> MUST reject
+            {
+                "key": "bad_header",
+                "value_as_written": 2.0,
+                "unit_as_written": "mm",
+                "verbatim_quote": "Thickness (in): 2.0",
+                "source_url": "https://specs.example.com/phone",
+            },
+        ]
+    )
+    assert {s.key: s.value_mm for s in accepted} == {
+        "shaft_diameter_mm": 6.0,
+        "device_thickness_mm": 11.4,
+        "insertion_depth_mm": 28.0,
+    }
+    rej = {r["key"]: r["reason"] for r in rejected}
+    assert rej == {
+        "bad_tolerance": "unit_mismatch_in_verbatim_quote",
+        "bad_multiaxis": "unit_mismatch_in_verbatim_quote",
+        "bad_mixed_axis": "unit_mismatch_in_verbatim_quote",
+        "bad_header": "unit_mismatch_in_verbatim_quote",
+    }
